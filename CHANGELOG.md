@@ -30,8 +30,22 @@ All notable changes to Root AI are documented here.
 - Centralized application exception handling and consistent API error responses.
 - HTTP request logging with request IDs and request duration.
 - Authentication tests covering registration, login, token validation, and authenticated user access.
+- Conversation management API:
+  - Create and list conversations.
+  - Retrieve and rename conversations.
+  - Archive and restore conversations.
+  - Delete conversations.
+- Message management API:
+  - Create user messages.
+  - Retrieve paginated conversation messages.
+- Conversation and message pagination.
+- Authenticated user ownership enforcement for conversation operations.
+- Protection against writing messages to archived conversations.
+- UTC timestamp normalization for conversation and message API responses.
+- Conversation and message API tests covering CRUD operations, pagination, validation, and ownership isolation.
 
 ### Changed
 
 - Backend configuration now supports an absolute SQLite database path anchored to the backend directory.
 - Backend configuration now supports JWT authentication settings.
+- Development dependencies now include pytest-cov for test coverage reporting.
