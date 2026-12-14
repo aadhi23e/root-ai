@@ -8,6 +8,7 @@ __pycache__/
 .coverage
 htmlcov/
 *.egg-info/
+_dev/
 
 # Node
 node_modules/
@@ -23,6 +24,7 @@ coverage/
 # Local data
 data/
 *.db
+*.db-journal
 *.sqlite
 *.sqlite3
 uploads/
