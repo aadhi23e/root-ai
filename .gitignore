@@ -24,6 +24,7 @@ coverage/
 # Local data
 data/
 *.db
+*.db-journal
 *.sqlite
 *.sqlite3
 uploads/
