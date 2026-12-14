@@ -6,6 +6,7 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
+DATABASE_DIR = BACKEND_DIR / "data"
 
 
 class Settings(BaseSettings):
@@ -27,6 +28,8 @@ class Settings(BaseSettings):
     api_v1_prefix: str = "/api/v1"
 
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
+
+    database_url: str = f"sqlite:///{(DATABASE_DIR / 'root_ai.db').resolve()}"
 
 
 @lru_cache
