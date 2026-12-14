@@ -1,10 +1,15 @@
-from pydantic import BaseModel, ConfigDict, Field
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class GenerationRequest(BaseModel):
-    """Parameters controlling an AI generation request."""
+    """Request parameters for an AI response generation."""
 
     model_config = ConfigDict(extra="forbid")
+
+    message: str = Field(min_length=1, max_length=100_000)
+    model_id: UUID
 
     temperature: float = Field(
         default=0.7,
@@ -17,3 +22,13 @@ class GenerationRequest(BaseModel):
         gt=0,
         le=32768,
     )
+
+    @field_validator("message")
+    @classmethod
+    def normalize_message(cls, value: str) -> str:
+        normalized = value.strip()
+
+        if not normalized:
+            raise ValueError("Message content cannot be empty.")
+
+        return normalized
