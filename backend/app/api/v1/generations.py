@@ -6,24 +6,34 @@ from time import perf_counter
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Header, Query
 from fastapi.responses import StreamingResponse
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.db.models.conversation import Conversation
+from app.db.models.generation import Generation
+from app.db.models.generation_event import GenerationEvent
 from app.db.session import SessionFactory, get_db
 from app.dependencies.authentication import CurrentUser
 from app.inference.errors import ProviderError
-from app.schemas.generation import GenerationRequest
+from app.schemas.generation import (
+    GenerationEventListResponse,
+    GenerationEventResponse,
+    GenerationListResponse,
+    GenerationRequest,
+    GenerationResponse,
+)
 from app.services import generation_engine
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(
-    prefix="/conversations",
-    tags=["Generations"],
-)
+router = APIRouter(tags=["Generations"])
 
 DatabaseSession = Annotated[Session, Depends(get_db)]
+
+PUBLIC_PROVIDER_ERROR = "The inference provider could not complete the request."
+PUBLIC_GENERATION_ERROR = "The AI response could not be completed."
 
 
 def encode_sse(
@@ -31,31 +41,121 @@ def encode_sse(
     data: dict[str, object],
     sequence_number: int,
 ) -> str:
-    """Encode a server-sent event with its sequence number."""
-
     return f"id: {sequence_number}\nevent: {event}\ndata: {json.dumps(data)}\n\n"
 
 
-@router.post(
-    "/{conversation_id}/generations/stream",
-)
-def stream_generation_endpoint(
-    conversation_id: UUID,
-    data: GenerationRequest,
-    session: DatabaseSession,
-    current_user: CurrentUser,
-) -> StreamingResponse:
-    """Generate and stream an AI response."""
+async def _monitor_cancellation(
+    generation_id: UUID,
+    cancellation: asyncio.Event,
+) -> None:
+    """Poll the database so cancellation also works across process-local signals."""
 
-    prepared = generation_engine.prepare_generation(
-        session,
-        current_user,
-        conversation_id,
-        data,
-    )
+    while not cancellation.is_set():
+        await asyncio.sleep(0.25)
+
+        if generation_engine.is_cancellation_requested(generation_id):
+            cancellation.set()
+            return
+
+
+def _get_generation_events(
+    generation_id: UUID,
+    after_sequence: int,
+    limit: int,
+) -> list[GenerationEvent]:
+    with SessionFactory() as session:
+        return list(
+            session.scalars(
+                select(GenerationEvent)
+                .where(
+                    GenerationEvent.generation_id == generation_id,
+                    GenerationEvent.sequence_number > after_sequence,
+                )
+                .order_by(GenerationEvent.sequence_number.asc())
+                .limit(limit)
+            ).all()
+        )
+
+
+def _get_generation_status(generation_id: UUID) -> str | None:
+    with SessionFactory() as session:
+        generation = session.get(Generation, generation_id)
+        return generation.status if generation is not None else None
+
+
+async def _replay_event_stream(
+    generation_id: UUID,
+    after_sequence: int = 0,
+) -> AsyncIterator[str]:
+    """Replay persisted events and wait for new events while generation is active."""
+
+    last_sequence = after_sequence
+
+    while True:
+        events = _get_generation_events(
+            generation_id,
+            last_sequence,
+            100,
+        )
+
+        for event in events:
+            yield encode_sse(
+                event.event_type,
+                {
+                    "generation_id": str(generation_id),
+                    **event.payload,
+                },
+                event.sequence_number,
+            )
+            last_sequence = event.sequence_number
+
+        current_status = _get_generation_status(generation_id)
+
+        if current_status is None or current_status in {
+            "completed",
+            "failed",
+            "cancelled",
+        }:
+            # Check once more before finishing, in case a final event was committed
+            # between the event query and the status query.
+            final_events = _get_generation_events(
+                generation_id,
+                last_sequence,
+                100,
+            )
+            for event in final_events:
+                yield encode_sse(
+                    event.event_type,
+                    {
+                        "generation_id": str(generation_id),
+                        **event.payload,
+                    },
+                    event.sequence_number,
+                )
+            return
+
+        await asyncio.sleep(0.25)
+
+
+def stream_generation_response(
+    prepared: generation_engine.PreparedGeneration,
+    user_id: UUID,
+) -> StreamingResponse:
+    """Build the SSE response for a new or previously submitted generation."""
 
     generation_id = prepared.generation_id
-    user_id = current_user.id
+    conversation_id = prepared.conversation_id
+
+    if prepared.replay_only:
+        return StreamingResponse(
+            _replay_event_stream(generation_id),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     async def event_stream() -> AsyncIterator[str]:
         started_at = perf_counter()
@@ -65,15 +165,33 @@ def stream_generation_endpoint(
         input_tokens: int | None = None
         output_tokens: int | None = None
         finish_reason: str | None = None
-
         sequence_number = prepared.next_sequence
+
+        cancellation = generation_engine.register_cancellation(generation_id)
+        monitor_task = asyncio.create_task(
+            _monitor_cancellation(generation_id, cancellation)
+        )
 
         with SessionFactory() as stream_session:
             try:
-                generation_engine.start_generation(
+                started = generation_engine.start_generation(
                     stream_session,
                     generation_id,
                 )
+
+                if not started:
+                    generation_engine.mark_generation_cancelled(
+                        stream_session,
+                        generation_id,
+                        0,
+                        sequence_number,
+                    )
+                    yield encode_sse(
+                        "generation.cancelled",
+                        {"generation_id": str(generation_id)},
+                        sequence_number,
+                    )
+                    return
 
                 generation_engine.append_generation_event(
                     stream_session,
@@ -96,16 +214,80 @@ def stream_generation_endpoint(
                     },
                     sequence_number,
                 )
-
                 sequence_number += 1
 
-                async for chunk in generation_engine.stream_provider_response(prepared):
+                provider_iterator = generation_engine.stream_provider_response(
+                    prepared
+                ).__aiter__()
+
+                while True:
+                    if cancellation.is_set():
+                        await provider_iterator.aclose()
+                        duration_ms = int((perf_counter() - started_at) * 1000)
+                        generation_engine.mark_generation_cancelled(
+                            stream_session,
+                            generation_id,
+                            duration_ms,
+                            sequence_number,
+                        )
+                        yield encode_sse(
+                            "generation.cancelled",
+                            {
+                                "generation_id": str(generation_id),
+                                "duration_ms": duration_ms,
+                            },
+                            sequence_number,
+                        )
+                        return
+
+                    next_chunk = asyncio.ensure_future(anext(provider_iterator))
+                    cancel_wait = asyncio.create_task(cancellation.wait())
+
+                    done, _ = await asyncio.wait(  # _ is pending
+                        {next_chunk, cancel_wait},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+
+                    if cancel_wait in done and cancellation.is_set():
+                        next_chunk.cancel()
+                        await asyncio.gather(
+                            next_chunk,
+                            return_exceptions=True,
+                        )
+                        await provider_iterator.aclose()
+
+                        duration_ms = int((perf_counter() - started_at) * 1000)
+                        generation_engine.mark_generation_cancelled(
+                            stream_session,
+                            generation_id,
+                            duration_ms,
+                            sequence_number,
+                        )
+                        yield encode_sse(
+                            "generation.cancelled",
+                            {
+                                "generation_id": str(generation_id),
+                                "duration_ms": duration_ms,
+                            },
+                            sequence_number,
+                        )
+                        return
+
+                    cancel_wait.cancel()
+                    await asyncio.gather(
+                        cancel_wait,
+                        return_exceptions=True,
+                    )
+
+                    try:
+                        chunk = next_chunk.result()
+                    except StopAsyncIteration:
+                        break
+
                     if chunk.input_tokens is not None:
                         input_tokens = chunk.input_tokens
-
                     if chunk.output_tokens is not None:
                         output_tokens = chunk.output_tokens
-
                     if chunk.finish_reason is not None:
                         finish_reason = chunk.finish_reason
 
@@ -134,12 +316,10 @@ def stream_generation_endpoint(
                         },
                         sequence_number,
                     )
-
                     sequence_number += 1
 
                 duration_ms = int((perf_counter() - started_at) * 1000)
-
-                time_to_first_token_ms = (
+                ttft_ms = (
                     int((first_token_at - started_at) * 1000)
                     if first_token_at is not None
                     else None
@@ -152,7 +332,7 @@ def stream_generation_endpoint(
                     generation_id,
                     content,
                     duration_ms,
-                    time_to_first_token_ms,
+                    ttft_ms,
                     input_tokens,
                     output_tokens,
                     finish_reason,
@@ -188,10 +368,8 @@ def stream_generation_endpoint(
 
             except asyncio.CancelledError:
                 duration_ms = int((perf_counter() - started_at) * 1000)
-
                 try:
                     stream_session.rollback()
-
                     generation_engine.mark_generation_cancelled(
                         stream_session,
                         generation_id,
@@ -200,46 +378,33 @@ def stream_generation_endpoint(
                     )
                 except Exception:
                     logger.exception(
-                        "Could not mark generation as cancelled: generation_id=%s",
+                        "Could not persist cancellation: generation_id=%s",
                         generation_id,
                     )
-
                 raise
 
             except ProviderError as exc:
                 logger.warning(
-                    "Provider error during generation: generation_id=%s code=%s",
+                    "Provider error: generation_id=%s code=%s",
                     generation_id,
                     exc.code,
                 )
-
                 duration_ms = int((perf_counter() - started_at) * 1000)
-
-                try:
-                    stream_session.rollback()
-
-                    generation_engine.fail_generation(
-                        stream_session,
-                        generation_id,
-                        duration_ms,
-                        exc.code,
-                        "The inference provider could not complete the request.",
-                        sequence_number,
-                    )
-                except Exception:
-                    logger.exception(
-                        "Could not persist provider failure: generation_id=%s",
-                        generation_id,
-                    )
-
+                stream_session.rollback()
+                generation_engine.fail_generation(
+                    stream_session,
+                    generation_id,
+                    duration_ms,
+                    exc.code,
+                    PUBLIC_PROVIDER_ERROR,
+                    sequence_number,
+                )
                 yield encode_sse(
                     "generation.failed",
                     {
                         "generation_id": str(generation_id),
                         "code": exc.code,
-                        "message": (
-                            "The inference provider could not complete the request."
-                        ),
+                        "message": PUBLIC_PROVIDER_ERROR,
                     },
                     sequence_number,
                 )
@@ -250,35 +415,33 @@ def stream_generation_endpoint(
                     generation_id,
                     user_id,
                 )
-
                 duration_ms = int((perf_counter() - started_at) * 1000)
-
-                try:
-                    stream_session.rollback()
-
-                    generation_engine.fail_generation(
-                        stream_session,
-                        generation_id,
-                        duration_ms,
-                        "generation_failed",
-                        "The AI response could not be completed.",
-                        sequence_number,
-                    )
-                except Exception:
-                    logger.exception(
-                        "Could not persist generation failure: generation_id=%s",
-                        generation_id,
-                    )
-
+                stream_session.rollback()
+                generation_engine.fail_generation(
+                    stream_session,
+                    generation_id,
+                    duration_ms,
+                    "generation_failed",
+                    PUBLIC_GENERATION_ERROR,
+                    sequence_number,
+                )
                 yield encode_sse(
                     "generation.failed",
                     {
                         "generation_id": str(generation_id),
                         "code": "generation_failed",
-                        "message": "The AI response could not be completed.",
+                        "message": PUBLIC_GENERATION_ERROR,
                     },
                     sequence_number,
                 )
+
+            finally:
+                monitor_task.cancel()
+                await asyncio.gather(
+                    monitor_task,
+                    return_exceptions=True,
+                )
+                generation_engine.unregister_cancellation(generation_id)
 
     return StreamingResponse(
         event_stream(),
@@ -288,4 +451,183 @@ def stream_generation_endpoint(
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },
+    )
+
+
+@router.post(
+    "/conversations/{conversation_id}/generations/stream",
+)
+def stream_generation_endpoint(
+    conversation_id: UUID,
+    data: GenerationRequest,
+    session: DatabaseSession,
+    current_user: CurrentUser,
+    idempotency_key: Annotated[
+        str | None,
+        Header(alias="Idempotency-Key", max_length=128),
+    ] = None,
+) -> StreamingResponse:
+    prepared = generation_engine.prepare_generation(
+        session,
+        current_user,
+        conversation_id,
+        data,
+        idempotency_key,
+    )
+    return stream_generation_response(prepared, current_user.id)
+
+
+@router.get(
+    "/generations/{generation_id}",
+    response_model=GenerationResponse,
+)
+def get_generation_endpoint(
+    generation_id: UUID,
+    session: DatabaseSession,
+    current_user: CurrentUser,
+) -> GenerationResponse:
+    generation = generation_engine.get_owned_generation(
+        session,
+        current_user,
+        generation_id,
+    )
+    return GenerationResponse.model_validate(generation)
+
+
+@router.get(
+    "/generations/{generation_id}/events",
+    response_model=GenerationEventListResponse,
+)
+def list_generation_events_endpoint(
+    generation_id: UUID,
+    session: DatabaseSession,
+    current_user: CurrentUser,
+    after_sequence: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+) -> GenerationEventListResponse:
+    generation_engine.get_owned_generation(
+        session,
+        current_user,
+        generation_id,
+    )
+
+    events = list(
+        session.scalars(
+            select(GenerationEvent)
+            .where(
+                GenerationEvent.generation_id == generation_id,
+                GenerationEvent.sequence_number > after_sequence,
+            )
+            .order_by(GenerationEvent.sequence_number.asc())
+            .limit(limit + 1)
+        ).all()
+    )
+
+    has_more = len(events) > limit
+    events = events[:limit]
+
+    last_sequence = events[-1].sequence_number if events else after_sequence
+
+    return GenerationEventListResponse(
+        items=[GenerationEventResponse.model_validate(event) for event in events],
+        last_sequence=last_sequence,
+        has_more=has_more,
+    )
+
+
+@router.post(
+    "/generations/{generation_id}/cancel",
+    response_model=GenerationResponse,
+)
+async def cancel_generation_endpoint(
+    generation_id: UUID,
+    session: DatabaseSession,
+    current_user: CurrentUser,
+) -> GenerationResponse:
+    generation = generation_engine.get_owned_generation(
+        session,
+        current_user,
+        generation_id,
+    )
+    generation_engine.request_generation_cancellation(
+        session,
+        generation,
+    )
+    session.refresh(generation)
+    return GenerationResponse.model_validate(generation)
+
+
+@router.post(
+    "/generations/{generation_id}/retry",
+)
+def retry_generation_endpoint(
+    generation_id: UUID,
+    session: DatabaseSession,
+    current_user: CurrentUser,
+    idempotency_key: Annotated[
+        str | None,
+        Header(alias="Idempotency-Key", max_length=128),
+    ] = None,
+) -> StreamingResponse:
+    original = generation_engine.get_owned_generation(
+        session,
+        current_user,
+        generation_id,
+    )
+    prepared = generation_engine.prepare_retry(
+        session,
+        current_user,
+        original,
+        idempotency_key,
+    )
+    return stream_generation_response(prepared, current_user.id)
+
+
+@router.get(
+    "/conversations/{conversation_id}/generations",
+    response_model=GenerationListResponse,
+)
+def list_conversation_generations_endpoint(
+    conversation_id: UUID,
+    session: DatabaseSession,
+    current_user: CurrentUser,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> GenerationListResponse:
+    conversation = session.scalar(
+        select(Conversation).where(
+            Conversation.id == conversation_id,
+            Conversation.user_id == current_user.id,
+        )
+    )
+    if conversation is None:
+        from app.core.exceptions import NotFoundError
+
+        raise NotFoundError("Conversation not found.")
+
+    filters = [
+        Generation.conversation_id == conversation_id,
+        Generation.user_id == current_user.id,
+    ]
+
+    total = (
+        session.scalar(select(func.count()).select_from(Generation).where(*filters))
+        or 0
+    )
+
+    generations = list(
+        session.scalars(
+            select(Generation)
+            .where(*filters)
+            .order_by(Generation.created_at.desc())
+            .limit(limit)
+            .offset(offset)
+        ).all()
+    )
+
+    return GenerationListResponse(
+        items=[GenerationResponse.model_validate(item) for item in generations],
+        total=total,
+        limit=limit,
+        offset=offset,
     )

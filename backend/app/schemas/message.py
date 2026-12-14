@@ -13,10 +13,22 @@ class MessageCreate(BaseModel):
     @classmethod
     def normalize_content(cls, value: str) -> str:
         normalized = value.strip()
-
         if not normalized:
             raise ValueError("Message content cannot be empty.")
+        return normalized
 
+
+class MessageUpdate(BaseModel):
+    """Request body for editing a user message."""
+
+    content: str = Field(min_length=1, max_length=100_000)
+
+    @field_validator("content")
+    @classmethod
+    def normalize_content(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Message content cannot be empty.")
         return normalized
 
 
@@ -48,10 +60,8 @@ class MessageResponse(BaseModel):
     ) -> datetime | None:
         if value is None:
             return None
-
         if value.tzinfo is None:
             return value.replace(tzinfo=UTC)
-
         return value.astimezone(UTC)
 
 
