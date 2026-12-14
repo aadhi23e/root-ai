@@ -36,7 +36,19 @@ class Settings(BaseSettings):
     )
     access_token_expire_minutes: int = Field(default=15, gt=0, le=60)
 
-    # OpenAI-compatible inference provider (vLLM).
+    # Shared inference configuration.
+    provider_timeout_seconds: float = Field(default=120.0, gt=0)
+
+    # vLLM configuration.
+    vllm_base_url: str = "http://localhost:8001/v1"
+    vllm_api_key: SecretStr = SecretStr("not-needed")
+
+    # Ollama OpenAI-compatible API configuration.
+    ollama_base_url: str = "http://localhost:11434/v1"
+    ollama_api_key: SecretStr = SecretStr("ollama")
+
+    # Temporary compatibility for the existing generation API.
+    # Remove when the new generation implementation replaces it.
     inference_base_url: str = "http://localhost:8001/v1"
     inference_api_key: SecretStr = SecretStr("not-needed")
     inference_model: str = "your-model-id"
