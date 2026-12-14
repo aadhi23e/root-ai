@@ -1,4 +1,6 @@
+
 <script setup lang="ts">
+import { onMounted, ref, watch } from 'vue'
 import {
   LogOut,
   MessageSquare,
@@ -6,16 +8,65 @@ import {
   Settings,
   Sprout,
 } from 'lucide-vue-next'
-import { useRouter } from 'vue-router'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { useAuth } from '@/composables/useAuth'
+import { api } from '@/services/api'
+import type { Conversation } from '@/types/api'
 
 const router = useRouter()
+const route = useRoute()
 const auth = useAuth()
+
+const conversations = ref<Conversation[]>([])
+const isLoadingConversations = ref(false)
+const conversationError = ref('')
+
+const activeConversationId = ref(
+  typeof route.params.conversationId === 'string'
+    ? route.params.conversationId
+    : '',
+)
+
+async function loadConversations(): Promise<void> {
+  isLoadingConversations.value = true
+  conversationError.value = ''
+
+  try {
+    const result = await api.getConversations()
+    conversations.value = result.items
+  } catch (error) {
+    conversationError.value = error instanceof Error
+      ? error.message
+      : 'Unable to load conversations.'
+  } finally {
+    isLoadingConversations.value = false
+  }
+}
 
 async function logout(): Promise<void> {
   auth.logout()
-  await router.replace('/login')
+  await router.replace({ name: 'login' })
 }
+
+function isActiveConversation(id: string): boolean {
+  return activeConversationId.value === id
+}
+
+onMounted(() => {
+  void loadConversations()
+})
+
+watch(
+  () => route.fullPath,
+  () => {
+    activeConversationId.value =
+      typeof route.params.conversationId === 'string'
+        ? route.params.conversationId
+        : ''
+
+    void loadConversations()
+  },
+)
 </script>
 
 <template>
@@ -42,20 +93,64 @@ async function logout(): Promise<void> {
         </p>
 
         <RouterLink
-          to="/chat"
+          :to="{ name: 'new-chat' }"
           class="new-chat-button"
+          :class="{ 'router-link-active': route.name === 'new-chat' }"
         >
           <Plus :size="17" />
           <span class="nav-label">New chat</span>
         </RouterLink>
 
-        <RouterLink
-          to="/chat"
-          class="nav-link"
-        >
-          <MessageSquare :size="17" />
-          <span class="nav-label">Conversations</span>
-        </RouterLink>
+        <div class="conversation-section">
+          <div class="conversation-heading">
+            <MessageSquare :size="16" />
+            <span class="nav-label">Recent conversations</span>
+          </div>
+
+          <div
+            v-if="isLoadingConversations && conversations.length === 0"
+            class="sidebar-empty"
+          >
+            Loading conversations...
+          </div>
+
+          <div
+            v-else-if="conversationError && conversations.length === 0"
+            class="sidebar-empty"
+          >
+            {{ conversationError }}
+          </div>
+
+          <div
+            v-else-if="conversations.length === 0"
+            class="sidebar-empty"
+          >
+            No conversations yet.
+          </div>
+
+          <div
+            v-else
+            class="conversation-list"
+          >
+            <RouterLink
+              v-for="conversation in conversations"
+              :key="conversation.id"
+              :to="{
+                name: 'conversation',
+                params: { conversationId: conversation.id },
+              }"
+              class="conversation-link"
+              :class="{
+                'conversation-link-active': isActiveConversation(conversation.id),
+              }"
+              :title="conversation.title"
+            >
+              <span class="conversation-title">
+                {{ conversation.title || 'New conversation' }}
+              </span>
+            </RouterLink>
+          </div>
+        </div>
       </section>
 
       <section class="mt-8">
@@ -64,7 +159,7 @@ async function logout(): Promise<void> {
         </p>
 
         <RouterLink
-          to="/settings"
+          :to="{ name: 'settings' }"
           class="nav-link"
         >
           <Settings :size="17" />

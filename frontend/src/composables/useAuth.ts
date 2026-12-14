@@ -1,98 +1,106 @@
+
 import { computed, ref } from 'vue'
-import { ApiError, TOKEN_STORAGE_KEY } from '@/services/api'
-import { authService } from '@/services/auth'
-import type {
-  LoginRequest,
-  RegisterRequest,
-  User,
-} from '@/types/auth'
+import { api, ApiError, TOKEN_STORAGE_KEY } from '@/services/api'
+import type { User } from '@/types/api'
 
-const token = ref<string | null>(
-  localStorage.getItem(TOKEN_STORAGE_KEY),
-)
-
+const token = ref<string | null>(localStorage.getItem(TOKEN_STORAGE_KEY))
 const user = ref<User | null>(null)
 const isLoading = ref(false)
-const initialized = ref(false)
+const isInitialized = ref(false)
 
-const isAuthenticated = computed(() => token.value !== null)
+let initialization: Promise<void> | null = null
 
-function saveToken(value: string): void {
+function saveToken(value: string | null): void {
   token.value = value
-  localStorage.setItem(TOKEN_STORAGE_KEY, value)
-}
 
-function clearSession(): void {
-  token.value = null
-  user.value = null
-  localStorage.removeItem(TOKEN_STORAGE_KEY)
-}
-
-async function login(data: LoginRequest): Promise<void> {
-  isLoading.value = true
-
-  try {
-    const response = await authService.login(data)
-
-    saveToken(response.access_token)
-
-    user.value = await authService.getCurrentUser()
-    initialized.value = true
-  } finally {
-    isLoading.value = false
+  if (value) {
+    localStorage.setItem(TOKEN_STORAGE_KEY, value)
+  } else {
+    localStorage.removeItem(TOKEN_STORAGE_KEY)
   }
 }
 
-async function register(data: RegisterRequest): Promise<User> {
-  isLoading.value = true
+async function initialize(): Promise<void> {
+  if (isInitialized.value) return
+  if (initialization) return initialization
 
-  try {
-    return await authService.register(data)
-  } finally {
-    isLoading.value = false
-  }
-}
-
-async function initialize(): Promise<boolean> {
-  if (initialized.value) {
-    return isAuthenticated.value
-  }
-
-  initialized.value = true
-
-  if (!token.value) {
-    return false
-  }
-
-  try {
-    user.value = await authService.getCurrentUser()
-    return true
-  } catch (error) {
-    if (error instanceof ApiError && error.status === 401) {
-      clearSession()
-      return false
+  initialization = (async () => {
+    if (!token.value) {
+      user.value = null
+      isInitialized.value = true
+      return
     }
 
-    // Preserve the token if the backend is temporarily unavailable.
-    // The user can retry when the backend becomes available.
-    return true
+    try {
+      user.value = await api.getCurrentUser()
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        saveToken(null)
+        user.value = null
+      }
+      // Keep the token when the backend is temporarily unreachable.
+    } finally {
+      isInitialized.value = true
+      initialization = null
+    }
+  })()
+
+  return initialization
+}
+
+async function login(credentials: {
+  email: string
+  password: string
+}): Promise<void> {
+  isLoading.value = true
+
+  try {
+    const result = await api.login(credentials)
+    saveToken(result.access_token)
+
+    try {
+      user.value = await api.getCurrentUser()
+    } catch (error) {
+      saveToken(null)
+      user.value = null
+      throw error
+    }
+
+    isInitialized.value = true
+  } finally {
+    isLoading.value = false
+  }
+}
+
+async function register(data: {
+  email: string
+  password: string
+  display_name: string
+}): Promise<User> {
+  isLoading.value = true
+
+  try {
+    return await api.register(data)
+  } finally {
+    isLoading.value = false
   }
 }
 
 function logout(): void {
-  clearSession()
-  initialized.value = true
+  saveToken(null)
+  user.value = null
+  isInitialized.value = true
 }
 
 export function useAuth() {
   return {
-    token,
-    user,
-    isLoading,
-    isAuthenticated,
+    token: computed(() => token.value),
+    user: computed(() => user.value),
+    isLoading: computed(() => isLoading.value),
+    isAuthenticated: computed(() => Boolean(token.value)),
+    initialize,
     login,
     register,
-    initialize,
     logout,
   }
 }

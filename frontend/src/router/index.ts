@@ -1,91 +1,66 @@
-import {
-  createRouter,
-  createWebHistory,
-} from 'vue-router'
 
+import { createRouter, createWebHistory } from 'vue-router'
+import { useAuth } from '@/composables/useAuth'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import LoginPage from '@/pages/LoginPage.vue'
 import RegisterPage from '@/pages/RegisterPage.vue'
 import ChatPage from '@/pages/ChatPage.vue'
 import SettingsPage from '@/pages/SettingsPage.vue'
-import { useAuth } from '@/composables/useAuth'
 
 const router = createRouter({
-  history: createWebHistory(import.meta.env.BASE_URL),
-
+  history: createWebHistory(),
   routes: [
     {
       path: '/login',
       name: 'login',
       component: LoginPage,
-      meta: {
-        guestOnly: true,
-        title: 'Sign in',
-      },
+      meta: { guestOnly: true },
     },
     {
       path: '/register',
       name: 'register',
       component: RegisterPage,
-      meta: {
-        guestOnly: true,
-        title: 'Create account',
-      },
+      meta: { guestOnly: true },
     },
     {
       path: '/',
       component: AppLayout,
-      meta: {
-        requiresAuth: true,
-      },
+      meta: { requiresAuth: true },
       children: [
         {
           path: '',
-          redirect: '/chat',
+          name: 'new-chat',
+          component: ChatPage,
+          meta: { title: 'New chat' },
         },
         {
-          path: 'chat',
-          name: 'chat',
+          path: 'chat/:conversationId',
+          name: 'conversation',
           component: ChatPage,
-          meta: {
-            title: 'Workspace',
-          },
+          props: true,
+          meta: { title: 'Conversation' },
         },
         {
           path: 'settings',
           name: 'settings',
           component: SettingsPage,
-          meta: {
-            title: 'Settings',
-          },
+          meta: { title: 'Settings' },
         },
       ],
     },
-    {
-      path: '/:pathMatch(.*)*',
-      redirect: '/',
-    },
   ],
-
-  scrollBehavior() {
-    return { top: 0 }
-  },
 })
 
 router.beforeEach(async (to) => {
   const auth = useAuth()
+  await auth.initialize()
 
-  const authenticated = await auth.initialize()
-
-  if (to.meta.requiresAuth && !authenticated) {
-    return {
-      name: 'login',
-      query: { redirect: to.fullPath },
-    }
+  if (to.meta.requiresAuth && !auth.isAuthenticated.value) {
+    return { name: 'login', query: { redirect: to.fullPath } }
   }
 
-  if (to.meta.guestOnly && authenticated) {
-    return { name: 'chat' }
+  if (to.meta.guestOnly && auth.isAuthenticated.value) {
+    return { name: 'new-chat' }
   }
 
   return true

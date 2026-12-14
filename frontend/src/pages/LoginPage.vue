@@ -1,11 +1,10 @@
+
 <script setup lang="ts">
 import { ref } from 'vue'
-import { RouterLink, useRouter, useRoute } from 'vue-router'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { ArrowRight, Eye, EyeOff, Sprout } from 'lucide-vue-next'
 import { ApiError } from '@/services/api'
 import { useAuth } from '@/composables/useAuth'
-
-
 
 const router = useRouter()
 const route = useRoute()
@@ -15,11 +14,15 @@ const email = ref('')
 const password = ref('')
 const showPassword = ref(false)
 const errorMessage = ref('')
-
-const registered = route.query.registered === 'true'
+const registered = ref(route.query.registered === 'true')
 
 async function submit(): Promise<void> {
   errorMessage.value = ''
+  registered.value = false
+
+  if (route.query.registered) {
+    await router.replace({ name: 'login' })
+  }
 
   try {
     await auth.login({
@@ -27,13 +30,15 @@ async function submit(): Promise<void> {
       password: password.value,
     })
 
-    await router.replace('/chat')
+    const redirect = typeof route.query.redirect === 'string'
+      ? route.query.redirect
+      : '/'
+
+    await router.replace(redirect)
   } catch (error) {
-    if (error instanceof ApiError) {
-      errorMessage.value = error.message
-    } else {
-      errorMessage.value = 'Unable to sign in. Please try again.'
-    }
+    errorMessage.value = error instanceof ApiError
+      ? error.message
+      : 'Unable to sign in. Please try again.'
   }
 }
 </script>
@@ -56,17 +61,18 @@ async function submit(): Promise<void> {
       </div>
 
       <div
+        v-if="registered"
+        class="form-success mb-5"
+      >
+        Your account was created successfully. Please sign in.
+      </div>
+
+      <div
         v-if="errorMessage"
         class="form-error mb-5"
         role="alert"
       >
         {{ errorMessage }}
-      </div>
-      <div
-        v-if="registered"
-        class="form-success mb-5"
-      >
-        Your account was created successfully. Please sign in.
       </div>
 
       <form
@@ -77,10 +83,7 @@ async function submit(): Promise<void> {
           <label
             for="email"
             class="form-label"
-          >
-            Email address
-          </label>
-
+          >Email address</label>
           <input
             id="email"
             v-model="email"
@@ -96,9 +99,7 @@ async function submit(): Promise<void> {
           <label
             for="password"
             class="form-label"
-          >
-            Password
-          </label>
+          >Password</label>
 
           <div class="relative">
             <input

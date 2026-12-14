@@ -1,6 +1,18 @@
+
 import type {
   ApiErrorResponse,
+  Conversation,
+  GenerationRequest,
   HealthResponse,
+  LoginRequest,
+  Message,
+  Model,
+  PaginatedResponse,
+  Provider,
+  RegisterRequest,
+  TokenResponse,
+  User,
+  CollectionResponse,
 } from '@/types/api'
 
 const API_BASE_URL = (
@@ -37,6 +49,26 @@ interface RequestOptions {
   signal?: AbortSignal
 }
 
+type StreamEventHandler = (
+  event: string,
+  payload: Record<string, unknown>,
+) => void
+
+function getErrorFromPayload(
+  payload: unknown,
+  status: number,
+): ApiError {
+  const errorPayload = payload as ApiErrorResponse | null
+
+  return new ApiError(
+    errorPayload?.error?.message ??
+      `Request failed with status ${status}.`,
+    status,
+    errorPayload?.error?.code ?? 'api_error',
+    errorPayload?.error,
+  )
+}
+
 async function request<T>(
   path: string,
   options: RequestOptions = {},
@@ -49,7 +81,7 @@ async function request<T>(
     headers.set('Content-Type', 'application/json')
   }
 
-  if (options.authenticated) {
+  if (options.authenticated ?? true) {
     const token = localStorage.getItem(TOKEN_STORAGE_KEY)
 
     if (!token) {
@@ -64,14 +96,12 @@ async function request<T>(
   }
 
   const controller = new AbortController()
-
   const timeout = setTimeout(
     () => controller.abort(),
     REQUEST_TIMEOUT_MS,
   )
 
   const abortFromCaller = () => controller.abort()
-
   options.signal?.addEventListener('abort', abortFromCaller)
 
   try {
@@ -88,9 +118,13 @@ async function request<T>(
         signal: controller.signal,
       })
     } catch (cause) {
+      if (options.signal?.aborted) {
+        throw new DOMException('Request aborted.', 'AbortError')
+      }
+
       if (cause instanceof Error && cause.name === 'AbortError') {
         throw new ApiError(
-          'The backend request timed out or was cancelled.',
+          'The backend request timed out.',
           0,
           'request_timeout',
         )
@@ -103,22 +137,17 @@ async function request<T>(
       )
     }
 
+    if (response.status === 204) {
+      return undefined as T
+    }
+
     const contentType = response.headers.get('content-type')
-    const payload =
-      contentType?.includes('application/json')
-        ? await response.json().catch(() => null)
-        : null
+    const payload = contentType?.includes('application/json')
+      ? await response.json().catch(() => null)
+      : null
 
     if (!response.ok) {
-      const errorPayload = payload as ApiErrorResponse | null
-
-      throw new ApiError(
-        errorPayload?.error?.message ??
-          `Request failed with status ${response.status}.`,
-        response.status,
-        errorPayload?.error?.code ?? 'api_error',
-        errorPayload?.error,
-      )
+      throw getErrorFromPayload(payload, response.status)
     }
 
     return payload as T
@@ -128,15 +157,134 @@ async function request<T>(
   }
 }
 
+async function streamGeneration(
+  conversationId: string,
+  data: GenerationRequest,
+  signal: AbortSignal,
+  onEvent: StreamEventHandler,
+): Promise<void> {
+  const token = localStorage.getItem(TOKEN_STORAGE_KEY)
+
+  if (!token) {
+    throw new ApiError(
+      'Your session has expired. Please sign in again.',
+      401,
+      'authentication_required',
+    )
+  }
+
+  let response: Response
+
+  try {
+    response = await fetch(
+      `${API_BASE_URL}/api/v1/conversations/${conversationId}/generations/stream`,
+      {
+        method: 'POST',
+        headers: {
+          Accept: 'text/event-stream',
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(data),
+        signal,
+      },
+    )
+  } catch (cause) {
+    if (signal.aborted) {
+      throw new DOMException('Generation aborted.', 'AbortError')
+    }
+
+    if (cause instanceof Error && cause.name === 'AbortError') {
+      throw new DOMException('Generation aborted.', 'AbortError')
+    }
+
+    throw new ApiError(
+      'Cannot connect to the Root AI backend.',
+      0,
+      'backend_unavailable',
+    )
+  }
+
+  if (!response.ok) {
+    const payload = await response.json().catch(() => null)
+    throw getErrorFromPayload(payload, response.status)
+  }
+
+  if (!response.body) {
+    throw new ApiError(
+      'The backend did not return a streaming response.',
+      0,
+      'stream_unavailable',
+    )
+  }
+
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+
+  let buffer = ''
+
+  function processEvent(block: string): void {
+    let event = 'message'
+    const dataLines: string[] = []
+
+    for (const line of block.split(/\r?\n/)) {
+      if (line.startsWith('event:')) {
+        event = line.slice(6).trim()
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trim())
+      }
+    }
+
+    if (dataLines.length === 0) return
+
+    const rawData = dataLines.join('\n')
+
+    try {
+      const payload = JSON.parse(rawData) as Record<string, unknown>
+      onEvent(event, payload)
+    } catch {
+      // Ignore malformed SSE payloads instead of breaking the stream.
+    }
+  }
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+
+      if (done) break
+
+      buffer += decoder.decode(value, { stream: true })
+
+      const blocks = buffer.split(/\r?\n\r?\n/)
+      buffer = blocks.pop() ?? ''
+
+      for (const block of blocks) {
+        processEvent(block)
+      }
+    }
+
+    buffer += decoder.decode()
+
+    if (buffer.trim()) {
+      processEvent(buffer)
+    }
+  } catch (cause) {
+    if (signal.aborted) {
+      throw new DOMException('Generation aborted.', 'AbortError')
+    }
+
+    throw cause
+  } finally {
+    reader.releaseLock()
+  }
+}
+
 export const api = {
   getBaseUrl(): string {
     return API_BASE_URL
   },
 
-  getHealth(): Promise<HealthResponse> {
-    return request<HealthResponse>('/api/v1/health')
-  },
-
+  // Generic HTTP methods retained for compatibility.
   get<T>(path: string, authenticated = true): Promise<T> {
     return request<T>(path, {
       method: 'GET',
@@ -172,6 +320,78 @@ export const api = {
     return request<T>(path, {
       method: 'DELETE',
       authenticated,
+    })
+  },
+
+  // Health.
+  getHealth(): Promise<HealthResponse> {
+    return request<HealthResponse>('/api/v1/health', {
+      authenticated: false,
+    })
+  },
+
+  // Authentication.
+  register(data: RegisterRequest): Promise<User> {
+    return request<User>('/api/v1/auth/register', {
+      method: 'POST',
+      body: data,
+      authenticated: false,
+    })
+  },
+
+  login(data: LoginRequest): Promise<TokenResponse> {
+    return request<TokenResponse>('/api/v1/auth/login', {
+      method: 'POST',
+      body: data,
+      authenticated: false,
+    })
+  },
+
+  getCurrentUser(): Promise<User> {
+    return request<User>('/api/v1/auth/me', {
+      authenticated: true,
+    })
+  },
+
+  // Conversations.
+  getConversations(): Promise<PaginatedResponse<Conversation>> {
+    return request('/api/v1/conversations?limit=100&offset=0')
+  },
+
+  createConversation(title: string): Promise<Conversation> {
+    return request('/api/v1/conversations', {
+      method: 'POST',
+      body: { title },
+    })
+  },
+
+  getConversation(id: string): Promise<Conversation> {
+    return request(`/api/v1/conversations/${id}`)
+  },
+
+  getMessages(
+    conversationId: string,
+  ): Promise<PaginatedResponse<Message>> {
+    return request(
+      `/api/v1/conversations/${conversationId}/messages?limit=100&offset=0`,
+    )
+  },
+
+  // Providers and models.
+  getProviders(): Promise<CollectionResponse<Provider>> {
+    return request('/api/v1/providers')
+  },
+
+  getModels(): Promise<CollectionResponse<Model>> {
+    return request('/api/v1/models?enabled_only=true')
+  },
+
+  // Generation.
+  streamGeneration,
+
+  cancelGeneration(generationId: string): Promise<unknown> {
+    return request(`/api/v1/generations/${generationId}/cancel`, {
+      method: 'POST',
     })
   },
 }
