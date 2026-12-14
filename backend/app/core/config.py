@@ -36,6 +36,13 @@ class Settings(BaseSettings):
     )
     access_token_expire_minutes: int = Field(default=15, gt=0, le=60)
 
+    # OpenAI-compatible inference provider (vLLM).
+    inference_base_url: str = "http://localhost:8001/v1"
+    inference_api_key: SecretStr = SecretStr("not-needed")
+    inference_model: str = "your-model-id"
+    inference_connect_timeout_seconds: float = Field(default=10.0, gt=0)
+    inference_read_timeout_seconds: float = Field(default=120.0, gt=0)
+
     @model_validator(mode="after")
     def validate_security_configuration(self) -> Settings:
         """Reject insecure authentication configuration in production."""
