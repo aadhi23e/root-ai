@@ -1,9 +1,20 @@
-from fastapi import FastAPI
+import logging
+import time
+import uuid
+
+from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.base import RequestResponseEndpoint
 
 from app.api.v1.router import api_router
 from app.core.config import settings
+from app.core.exceptions import register_exception_handlers
+from app.core.logging import configure_logging
 from app.lifespan import lifespan
+
+configure_logging()
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title=settings.app_name,
@@ -12,6 +23,8 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+register_exception_handlers(app)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
@@ -19,6 +32,37 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def request_logging_middleware(
+    request: Request,
+    call_next: RequestResponseEndpoint,
+) -> Response:
+    """Attach a request ID and log HTTP request duration."""
+
+    request_id = str(uuid.uuid4())
+    request.state.request_id = request_id
+
+    started_at = time.perf_counter()
+
+    response = await call_next(request)
+
+    duration_ms = (time.perf_counter() - started_at) * 1000
+
+    response.headers["X-Request-ID"] = request_id
+
+    logger.info(
+        "%s %s completed with status %s in %.2f ms",
+        request.method,
+        request.url.path,
+        response.status_code,
+        duration_ms,
+        extra={"request_id": request_id},
+    )
+
+    return response
+
 
 app.include_router(
     api_router,

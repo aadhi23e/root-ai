@@ -23,7 +23,15 @@ All notable changes to Root AI are documented here.
 - Database relationships, constraints, and indexes.
 - Database connection health check during application startup.
 - Initial database relationship and constraint tests.
+- Argon2id password hashing and verification.
+- User registration with email validation and password policy enforcement.
+- User login with JWT access token generation.
+- JWT bearer token validation and authenticated user retrieval.
+- Centralized application exception handling and consistent API error responses.
+- HTTP request logging with request IDs and request duration.
+- Authentication tests covering registration, login, token validation, and authenticated user access.
 
 ### Changed
 
 - Backend configuration now supports an absolute SQLite database path anchored to the backend directory.
+- Backend configuration now supports JWT authentication settings.
