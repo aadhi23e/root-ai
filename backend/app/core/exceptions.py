@@ -32,6 +32,17 @@ class ConflictError(AppException):
         super().__init__(message, 409, error_code)
 
 
+class NotFoundError(AppException):
+    """Requested resource does not exist or is not accessible."""
+
+    def __init__(
+        self,
+        message: str = "Resource not found.",
+        error_code: str = "resource_not_found",
+    ) -> None:
+        super().__init__(message, 404, error_code)
+
+
 class AuthenticationError(AppException):
     """Authentication failure."""
 

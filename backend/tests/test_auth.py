@@ -16,6 +16,7 @@ TEST_JWT_SECRET = (
     "1a10959603acfb4feedf21017816e6b9"
 )
 
+
 @pytest.fixture
 def auth_client() -> Generator[TestClient]:
     """Create an API client with an isolated SQLite database."""
