@@ -1,4 +1,3 @@
-
 export interface HealthResponse {
   status: 'ok'
   application: string
@@ -18,3 +17,15 @@ export type BackendConnectionStatus =
   | 'checking'
   | 'online'
   | 'offline'
+
+export interface ApiErrorResponse {
+  error?: {
+    code?: string
+    message?: string
+    details?: Array<{
+      field?: string
+      message?: string
+    }>
+    request_id?: string
+  }
+}

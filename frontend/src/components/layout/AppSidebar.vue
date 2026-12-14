@@ -1,95 +1,101 @@
-
 <script setup lang="ts">
 import {
-  Activity,
-  FolderOpen,
+  LogOut,
   MessageSquare,
+  Plus,
   Settings,
   Sprout,
 } from 'lucide-vue-next'
+import { useRouter } from 'vue-router'
+import { useAuth } from '@/composables/useAuth'
 
-const navigation = [
-  {
-    label: 'Overview',
-    path: '/',
-    icon: Activity,
-  },
-  {
-    label: 'Conversations',
-    path: '/conversations',
-    icon: MessageSquare,
-    disabled: true,
-  },
-  {
-    label: 'Projects',
-    path: '/projects',
-    icon: FolderOpen,
-    disabled: true,
-  },
-  {
-    label: 'Settings',
-    path: '/settings',
-    icon: Settings,
-  },
-]
+const router = useRouter()
+const auth = useAuth()
+
+async function logout(): Promise<void> {
+  auth.logout()
+  await router.replace('/login')
+}
 </script>
 
 <template>
   <aside class="sidebar">
-    <div class="sidebar-brand flex items-center gap-3 border-b border-[var(--border)] px-5 py-5">
+    <div class="sidebar-brand">
       <div class="brand-mark">
-        <Sprout :size="22" />
+        <Sprout :size="23" />
       </div>
 
       <div class="brand-text min-w-0">
-        <h1 class="text-base font-semibold tracking-tight">Root AI</h1>
-        <p class="text-[11px] subtle">Your AI workspace</p>
+        <h1 class="text-base font-semibold tracking-tight">
+          Root AI
+        </h1>
+        <p class="text-[10px] subtle">
+          Intelligence, grounded at the root.
+        </p>
       </div>
     </div>
 
-    <nav class="sidebar-navigation flex-1 space-y-7 px-4 py-6">
+    <nav class="sidebar-navigation">
       <section>
-        <p class="sidebar-section-label mb-3 px-3 text-[10px] font-semibold uppercase tracking-[0.16em] subtle">
-          Workspace
+        <p class="sidebar-section-label">
+          WORKSPACE
         </p>
 
-        <div class="space-y-1">
-          <template v-for="item in navigation" :key="item.path">
-            <RouterLink
-              v-if="!item.disabled"
-              :to="item.path"
-              class="nav-link"
-              :aria-label="item.label"
-            >
-              <component :is="item.icon" :size="17" />
-              <span class="nav-label text-[13px]">{{ item.label }}</span>
-            </RouterLink>
+        <RouterLink
+          to="/chat"
+          class="new-chat-button"
+        >
+          <Plus :size="17" />
+          <span class="nav-label">New chat</span>
+        </RouterLink>
 
-            <div
-              v-else
-              class="nav-link cursor-not-allowed opacity-40"
-              :title="`${item.label} will be available in a future release`"
-              :aria-label="`${item.label}, coming soon`"
-            >
-              <component :is="item.icon" :size="17" />
-              <span class="nav-label text-[13px]">{{ item.label }}</span>
-              <span class="nav-label ml-auto text-[9px] subtle">Soon</span>
-            </div>
-          </template>
-        </div>
+        <RouterLink
+          to="/chat"
+          class="nav-link"
+        >
+          <MessageSquare :size="17" />
+          <span class="nav-label">Conversations</span>
+        </RouterLink>
+      </section>
+
+      <section class="mt-8">
+        <p class="sidebar-section-label">
+          PREFERENCES
+        </p>
+
+        <RouterLink
+          to="/settings"
+          class="nav-link"
+        >
+          <Settings :size="17" />
+          <span class="nav-label">Settings</span>
+        </RouterLink>
       </section>
     </nav>
 
-    <div class="sidebar-footer border-t border-[var(--border)] p-4">
-      <div class="flex items-center gap-3 rounded-lg bg-[var(--surface-raised)] p-3">
-        <div class="brand-mark !h-8 !w-8 !rounded-lg">
-          <Sprout :size="17" />
+    <div class="sidebar-footer">
+      <div class="sidebar-user">
+        <div class="user-avatar">
+          {{ auth.user.value?.display_name?.charAt(0).toUpperCase() ?? 'U' }}
         </div>
 
-        <div class="sidebar-footer-text min-w-0">
-          <p class="text-xs font-medium">Root AI</p>
-          <p class="text-[10px] subtle">Version 0.0.1</p>
+        <div class="sidebar-footer-text min-w-0 flex-1">
+          <p class="truncate text-xs font-semibold">
+            {{ auth.user.value?.display_name ?? 'Root AI User' }}
+          </p>
+          <p class="truncate text-[10px] subtle">
+            {{ auth.user.value?.email ?? 'Account' }}
+          </p>
         </div>
+
+        <button
+          class="icon-button !h-8 !w-8"
+          title="Sign out"
+          aria-label="Sign out"
+          @click="logout"
+        >
+          <LogOut :size="15" />
+        </button>
       </div>
     </div>
   </aside>
