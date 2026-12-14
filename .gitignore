@@ -8,6 +8,7 @@ __pycache__/
 .coverage
 htmlcov/
 *.egg-info/
+_dev/
 
 # Node
 node_modules/
