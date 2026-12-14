@@ -2,7 +2,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
@@ -30,6 +30,25 @@ class Settings(BaseSettings):
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
 
     database_url: str = f"sqlite:///{(DATABASE_DIR / 'root_ai.db').resolve()}"
+
+    jwt_secret_key: SecretStr = SecretStr(
+        "development-only-secret-key-change-before-production-123456"
+    )
+    access_token_expire_minutes: int = Field(default=15, gt=0, le=60)
+
+    @model_validator(mode="after")
+    def validate_security_configuration(self) -> Settings:
+        """Reject insecure authentication configuration in production."""
+
+        if self.environment == "production":
+            secret = self.jwt_secret_key.get_secret_value()
+
+            if secret.startswith("development-only-") or len(secret) < 32:
+                raise ValueError(
+                    "A strong ROOT_AI_JWT_SECRET_KEY is required in production."
+                )
+
+        return self
 
 
 @lru_cache
