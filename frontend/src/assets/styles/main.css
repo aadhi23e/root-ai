@@ -51,6 +51,59 @@
   --success: #367b43;
 }
 
+
+/* ========================================
+   Global themed scrollbar
+======================================== */
+
+:root {
+  --scrollbar-size: 7px;
+  --scrollbar-thumb: #477a50;
+  --scrollbar-thumb-hover: #5d9166;
+  --scrollbar-track: transparent;
+}
+
+:root[data-theme="light"] {
+  --scrollbar-thumb: #a8c3a0;
+  --scrollbar-thumb-hover: #7fa77a;
+  --scrollbar-track: transparent;
+}
+
+/* Firefox */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+/* Chromium / Edge / Chrome */
+*::-webkit-scrollbar {
+  width: var(--scrollbar-size);
+  height: var(--scrollbar-size);
+}
+
+*::-webkit-scrollbar-track {
+  background: var(--scrollbar-track);
+  border-radius: 10px;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border: 2px solid transparent;
+  border-radius: 10px;
+  background-clip: padding-box;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+
 * {
   box-sizing: border-box;
 }
