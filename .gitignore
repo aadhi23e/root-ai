@@ -28,7 +28,6 @@ data/
 *.sqlite
 *.sqlite3
 uploads/
-models/
 artifacts/
 
 # Editors
