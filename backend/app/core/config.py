@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     jwt_secret_key: SecretStr = SecretStr(
         "development-only-secret-key-change-before-production-123456"
     )
-    access_token_expire_minutes: int = Field(default=15, gt=0, le=60)
+    access_token_expire_minutes: int = Field(default=60, gt=0, le=60)
 
     # Shared inference configuration.
     provider_timeout_seconds: float = Field(default=120.0, gt=0)
