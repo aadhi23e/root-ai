@@ -27,6 +27,7 @@ export interface ConversationWorkspaceState {
   isLoadingHistory: boolean
   isSending: boolean
   isLoaded: boolean
+  isStopping: boolean
 
   errorMessage: string
   generationError: string
@@ -61,6 +62,7 @@ function createState(
     isLoadingHistory: false,
     isSending: false,
     isLoaded: false,
+    isStopping: false,
 
     errorMessage: '',
     generationError: '',
@@ -288,6 +290,7 @@ function delay(milliseconds: number): Promise<void> {
   })
 }
 
+
 async function waitForGenerationToFinish(
   state: ConversationWorkspaceState,
   initialGenerationId: string | null,
@@ -299,11 +302,14 @@ async function waitForGenerationToFinish(
   let cancellationRequested = false
 
   while (Date.now() - startedAt < timeoutMs) {
+    if (!isStateGenerating(state)) {
+      return true
+    }
+
     if (!state.conversationId) {
       return false
     }
 
-    // The SSE stream may have delivered the ID while we were waiting.
     generationId ??= state.generationId
 
     if (!generationId) {
@@ -325,7 +331,7 @@ async function waitForGenerationToFinish(
           state.generationId = generationId
         }
       } catch {
-        // Keep waiting; the request may still be establishing the generation.
+        // Keep waiting while the generation is being established.
       }
     }
 
@@ -336,8 +342,7 @@ async function waitForGenerationToFinish(
         try {
           await api.cancelGeneration(generationId)
         } catch {
-          // It may have completed or been cancelled just before this request.
-          // The persisted status check below determines the actual outcome.
+          // The generation may have completed before cancellation.
         }
       }
 
@@ -349,7 +354,7 @@ async function waitForGenerationToFinish(
           return true
         }
       } catch {
-        // A temporary polling failure is not confirmation of cancellation.
+        // A failed status lookup does not confirm cancellation.
       }
     }
 
@@ -358,6 +363,7 @@ async function waitForGenerationToFinish(
 
   return false
 }
+
 async function refreshRecoveredGeneration(
   state: ConversationWorkspaceState,
 ): Promise<void> {
@@ -427,24 +433,30 @@ async function recoverConversationGeneration(
       state.conversationId,
     )
 
-    const activeGeneration = result.items
-      .filter((item) => isActiveStatus(item.status))
-      .sort(
-        (a, b) =>
-          new Date(b.created_at).getTime() -
-          new Date(a.created_at).getTime(),
-      )[0]
+    const latestGeneration = [...result.items].sort(
+      (a, b) =>
+        new Date(b.created_at).getTime() -
+        new Date(a.created_at).getTime(),
+    )[0]
 
-    if (!activeGeneration) return
+    if (!latestGeneration) return
 
-    state.generationId = activeGeneration.id
-    state.generationStatus = activeGeneration.status
-    state.generationError = ''
+    state.generationId = latestGeneration.id
+    state.generationStatus = latestGeneration.status
+    state.generationError =
+      latestGeneration.status === 'failed'
+        ? latestGeneration.error_message ?? 'The generation failed.'
+        : ''
+
     state.assistantDraft = ''
     state.lastEventSequence = 0
 
+    if (!isActiveStatus(latestGeneration.status)) {
+      return
+    }
+
     const eventResult = await api.getGenerationEvents(
-      activeGeneration.id,
+      latestGeneration.id,
       0,
       500,
     )
@@ -459,7 +471,7 @@ async function recoverConversationGeneration(
 
     startRecoveryPolling(state)
   } catch {
-    // Conversation history is still usable if generation recovery fails.
+    // Conversation history remains available if recovery fails.
   }
 }
 
@@ -858,10 +870,13 @@ async function stopGeneration(
 ): Promise<void> {
   const state = getStateForConversation(conversationId)
 
-  if (!isStateGenerating(state)) return
+  if (!isStateGenerating(state) || state.isStopping) {
+    return
+  }
 
   const controller = state.controller
 
+  state.isStopping = true
   state.generationError = ''
 
   try {
@@ -876,10 +891,10 @@ async function stopGeneration(
       return
     }
 
-    // Only disconnect the stream after the backend confirms a terminal state.
+    // Disconnect only after the backend confirms a terminal state.
     controller?.abort()
 
-    // Do not overwrite completed or failed with cancelled.
+    // Preserve completed and failed statuses.
     if (isStateGenerating(state)) {
       state.generationStatus = 'cancelled'
     }
@@ -896,6 +911,8 @@ async function stopGeneration(
       error instanceof Error
         ? `Could not stop generation: ${error.message}`
         : 'Could not confirm generation cancellation.'
+  } finally {
+    state.isStopping = false
   }
 }
 
@@ -905,7 +922,12 @@ async function retryGeneration(
   const state = getStateForConversation(conversationId)
   const previousGenerationId = state.generationId
 
-  if (!previousGenerationId || isStateGenerating(state)) {
+  if (
+    !previousGenerationId ||
+    state.generationStatus !== 'failed' ||
+    isStateGenerating(state) ||
+    state.isStopping
+  ) {
     return
   }
 

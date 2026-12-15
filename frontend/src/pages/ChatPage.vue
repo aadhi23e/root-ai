@@ -33,6 +33,7 @@ const {
   loadInitialConversations,
   sendMessage,
   stopGeneration,
+  retryGeneration,
   disposeWorkspace,
 } = useChatWorkspace()
 
@@ -75,7 +76,8 @@ const canSend = computed(
   () =>
     activeState.value.draft.trim().length > 0 &&
     Boolean(selectedModelId.value) &&
-    !isGenerating.value,
+    !isGenerating.value &&
+    !activeState.value.isStopping,
 )
 
 async function loadOptions(): Promise<void> {
@@ -163,6 +165,12 @@ function handleStop(): void {
   void stopGeneration(conversationId.value)
 }
 
+async function handleRetry(): Promise<void> {
+  if (!conversationId.value) return
+
+  await retryGeneration(conversationId.value)
+}
+
 function useSuggestion(value: string): void {
   activeState.value.draft = value
 }
@@ -195,7 +203,6 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
-  // Leaving the chat workspace disconnects and cancels its active streams.
   disposeWorkspace()
 })
 </script>
@@ -224,6 +231,8 @@ onUnmounted(() => {
       :generation-status="activeState.generationStatus"
       :generation-error="activeState.generationError"
       :is-loading="activeState.isLoadingHistory"
+      :is-stopping="activeState.isStopping"
+      @retry="handleRetry"
     />
 
     <div
