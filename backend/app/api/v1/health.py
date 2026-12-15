@@ -1,15 +1,14 @@
 from fastapi import APIRouter, HTTPException, status
 
 from app.core.config import settings
+from app.inference.errors import ProviderError
+from app.inference.registry import provider_registry
 from app.schemas.health import (
     HealthResponse,
     InferenceHealthResponse,
     LivenessResponse,
+    ProviderHealthItem,
     ReadinessResponse,
-)
-from app.services.inference_client import (
-    InferenceProviderError,
-    get_inference_client,
 )
 
 router = APIRouter(prefix="/health", tags=["Health"])
@@ -46,26 +45,56 @@ async def liveness_check() -> LivenessResponse:
     response_model=InferenceHealthResponse,
 )
 async def inference_health_check() -> InferenceHealthResponse:
-    """Check inference provider connectivity and configured model availability."""
+    """Check connectivity and model availability for registered providers."""
 
-    client = get_inference_client()
+    provider_results: list[ProviderHealthItem] = []
 
-    try:
-        available_models = await client.check_connection()
-    except InferenceProviderError as exc:
+    for adapter_key in provider_registry.keys():
+        adapter = provider_registry.get(adapter_key)
+
+        try:
+            models = await adapter.list_models()
+
+            provider_results.append(
+                ProviderHealthItem(
+                    provider=adapter_key,
+                    healthy=True,
+                    model_count=len(models),
+                    available_models=[
+                        model.identifier for model in models
+                    ],
+                )
+            )
+
+        except ProviderError as exc:
+            provider_results.append(
+                ProviderHealthItem(
+                    provider=adapter_key,
+                    healthy=False,
+                    error=exc.code,
+                )
+            )
+
+    healthy_count = sum(
+        1 for provider in provider_results if provider.healthy
+    )
+
+    if healthy_count == len(provider_results) and provider_results:
+        result_status = "available"
+    elif healthy_count > 0:
+        result_status = "degraded"
+    else:
+        result_status = "unavailable"
+
+    response = InferenceHealthResponse(
+        status=result_status,
+        providers=provider_results,
+    )
+
+    if result_status == "unavailable":
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Inference provider is unavailable.",
-        ) from exc
-
-    if settings.inference_model not in available_models:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Configured inference model is not available.",
+            detail=response.model_dump(),
         )
 
-    return InferenceHealthResponse(
-        status="available",
-        configured_model=settings.inference_model,
-        available_models=available_models,
-    )
+    return response

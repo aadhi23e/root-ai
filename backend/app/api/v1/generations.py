@@ -1,8 +1,7 @@
-
 import asyncio
 import json
 import logging
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncIterator
 from time import perf_counter
 from typing import Annotated, Any
 from uuid import UUID
@@ -35,8 +34,8 @@ router = APIRouter(tags=["Generations"])
 
 DatabaseSession = Annotated[Session, Depends(get_db)]
 
-PUBLIC_PROVIDER_ERROR = "The inference provider could not complete the request."
 PUBLIC_GENERATION_ERROR = "The AI response could not be completed."
+
 
 def get_public_provider_error(code: str) -> str:
     """Return a safe, user-facing message for a provider error."""
@@ -51,8 +50,7 @@ def get_public_provider_error(code: str) -> str:
             "Check that its service is running, then try again."
         ),
         "provider_timeout": (
-            "The inference provider took too long to respond. "
-            "Try again."
+            "The inference provider took too long to respond. Try again."
         ),
         "provider_http_error": (
             "The inference provider rejected or could not process "
@@ -64,6 +62,7 @@ def get_public_provider_error(code: str) -> str:
         code,
         "The inference provider could not complete the request.",
     )
+
 
 def encode_sse(
     event: str,
@@ -81,7 +80,7 @@ async def _monitor_cancellation(
     generation_id: UUID,
     cancellation: asyncio.Event,
 ) -> None:
-    """Monitor database cancellation requests, including cross-process requests."""
+    """Observe cancellation requests made through the API or another process."""
 
     while not cancellation.is_set():
         await asyncio.sleep(0.25)
@@ -94,7 +93,7 @@ async def _monitor_cancellation(
 async def _cancel_pending_tasks(
     *tasks: asyncio.Task[Any] | None,
 ) -> None:
-    """Cancel and await outstanding tasks before releasing their resources."""
+    """Cancel and await outstanding tasks."""
 
     active_tasks = [task for task in tasks if task is not None]
 
@@ -107,10 +106,10 @@ async def _cancel_pending_tasks(
 
 
 async def _close_provider_iterator(
-    provider_iterator: AsyncGenerator[StreamChunk, None] | None,
+    provider_iterator: Any,
     generation_id: UUID,
 ) -> None:
-    """Close the provider stream without preventing generation cleanup."""
+    """Close the provider iterator safely."""
 
     if provider_iterator is None:
         return
@@ -177,13 +176,13 @@ async def _replay_event_stream(
 
         current_status = _get_generation_status(generation_id)
 
-        if current_status is None or current_status in {
+        if current_status is None or current_status in (
             "completed",
             "failed",
             "cancelled",
-        }:
-            # Fetch once more to avoid missing a final event committed between
-            # the previous event query and the status query.
+        ):
+            # Fetch again so a final event committed between the first
+            # event query and status query is not missed.
             final_events = _get_generation_events(
                 generation_id,
                 last_sequence,
@@ -206,6 +205,14 @@ async def _replay_event_stream(
         await asyncio.sleep(0.25)
 
 
+def _stream_headers() -> dict[str, str]:
+    return {
+        "Cache-Control": "no-cache",
+        "Connection": "keep-alive",
+        "X-Accel-Buffering": "no",
+    }
+
+
 def stream_generation_response(
     prepared: generation_engine.PreparedGeneration,
     user_id: UUID,
@@ -219,11 +226,7 @@ def stream_generation_response(
         return StreamingResponse(
             _replay_event_stream(generation_id),
             media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-            },
+            headers=_stream_headers(),
         )
 
     async def event_stream() -> AsyncIterator[str]:
@@ -242,11 +245,11 @@ def stream_generation_response(
             _monitor_cancellation(generation_id, cancellation)
         )
 
-        with SessionFactory() as stream_session:
-            provider_iterator: AsyncGenerator[StreamChunk, None] | None = None
-            pending_next_task: asyncio.Task[StreamChunk] | None = None
-            pending_cancel_task: asyncio.Task[bool] | None = None
+        provider_iterator = None
+        pending_next_task: asyncio.Task[StreamChunk] | None = None
+        pending_cancel_task: asyncio.Task[bool] | None = None
 
+        with SessionFactory() as stream_session:
             try:
                 started = generation_engine.start_generation(
                     stream_session,
@@ -254,6 +257,8 @@ def stream_generation_response(
                 )
 
                 if not started:
+                    # This can happen if the user cancelled between
+                    # generation creation and the start of the SSE stream.
                     generation_engine.mark_generation_cancelled(
                         stream_session,
                         generation_id,
@@ -297,11 +302,6 @@ def stream_generation_response(
 
                 while True:
                     if cancellation.is_set():
-                        await _close_provider_iterator(
-                            provider_iterator,
-                            generation_id,
-                        )
-
                         duration_ms = int(
                             (perf_counter() - started_at) * 1000
                         )
@@ -326,32 +326,17 @@ def stream_generation_response(
                     pending_next_task = asyncio.create_task(
                         anext(provider_iterator)
                     )
-
                     pending_cancel_task = asyncio.create_task(
                         cancellation.wait()
                     )
 
-                    try:
-                        done, _ = await asyncio.wait(
-                            {
-                                pending_next_task,
-                                pending_cancel_task,
-                            },
-                            return_when=asyncio.FIRST_COMPLETED,
-                        )
-
-                    except asyncio.CancelledError:
-                        # The SSE client disconnected. Stop both child tasks
-                        # before allowing the provider stream to be closed.
-                        await _cancel_pending_tasks(
+                    done, _ = await asyncio.wait(
+                        {
                             pending_next_task,
                             pending_cancel_task,
-                        )
-
-                        pending_next_task = None
-                        pending_cancel_task = None
-
-                        raise
+                        },
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
 
                     if (
                         pending_cancel_task in done
@@ -364,11 +349,6 @@ def stream_generation_response(
 
                         pending_next_task = None
                         pending_cancel_task = None
-
-                        await _close_provider_iterator(
-                            provider_iterator,
-                            generation_id,
-                        )
 
                         duration_ms = int(
                             (perf_counter() - started_at) * 1000
@@ -391,21 +371,16 @@ def stream_generation_response(
                         )
                         return
 
-                    # The provider returned a chunk first. Stop waiting for
-                    # cancellation before processing that chunk.
                     if pending_cancel_task is not None:
                         pending_cancel_task.cancel()
-
                         await asyncio.gather(
                             pending_cancel_task,
                             return_exceptions=True,
                         )
-
                         pending_cancel_task = None
 
                     try:
                         chunk = pending_next_task.result()
-
                     except StopAsyncIteration:
                         pending_next_task = None
                         break
@@ -430,7 +405,6 @@ def stream_generation_response(
                     generated_parts.append(chunk.content)
                     content = "".join(generated_parts)
 
-                    # Persist partial output as generation progresses.
                     generation_engine.update_generation_progress(
                         stream_session,
                         generation_id,
@@ -508,22 +482,16 @@ def stream_generation_response(
                 )
 
             except asyncio.CancelledError:
-                # A disconnected SSE client must stop the actual generation,
-                # not just stop receiving its output.
+                # Client disconnected. Cancel the actual provider operation
+                # and persist the generation as cancelled.
                 cancellation.set()
 
                 await _cancel_pending_tasks(
                     pending_next_task,
                     pending_cancel_task,
                 )
-
                 pending_next_task = None
                 pending_cancel_task = None
-
-                await _close_provider_iterator(
-                    provider_iterator,
-                    generation_id,
-                )
 
                 duration_ms = int(
                     (perf_counter() - started_at) * 1000
@@ -538,10 +506,10 @@ def stream_generation_response(
                         duration_ms,
                         sequence_number,
                     )
-
                 except Exception:
                     logger.exception(
-                        "Could not persist cancellation: generation_id=%s",
+                        "Could not persist disconnected generation cancellation: "
+                        "generation_id=%s",
                         generation_id,
                     )
 
@@ -614,7 +582,6 @@ def stream_generation_response(
                 )
 
             finally:
-                # Defensive cleanup for normal completion and unexpected errors.
                 await _cancel_pending_tasks(
                     pending_next_task,
                     pending_cancel_task,
@@ -626,7 +593,6 @@ def stream_generation_response(
                 )
 
                 monitor_task.cancel()
-
                 await asyncio.gather(
                     monitor_task,
                     return_exceptions=True,
@@ -637,11 +603,7 @@ def stream_generation_response(
     return StreamingResponse(
         event_stream(),
         media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
+        headers=_stream_headers(),
     )
 
 
@@ -723,9 +685,7 @@ def list_generation_events_endpoint(
     events = events[:limit]
 
     last_sequence = (
-        events[-1].sequence_number
-        if events
-        else after_sequence
+        events[-1].sequence_number if events else after_sequence
     )
 
     return GenerationEventListResponse(

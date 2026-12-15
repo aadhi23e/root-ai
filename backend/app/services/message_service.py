@@ -1,7 +1,7 @@
 import logging
 from uuid import UUID
 
-from sqlalchemy import func, select, update, case
+from sqlalchemy import case, func, select, update
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import ConflictError

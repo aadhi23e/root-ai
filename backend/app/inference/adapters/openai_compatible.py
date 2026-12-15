@@ -120,7 +120,7 @@ class OpenAICompatibleAdapter:
         temperature: float,
         max_output_tokens: int,
     ) -> AsyncIterator[StreamChunk]:
-        """Stream a chat completion from the provider."""
+        """Stream a chat completion and always close its HTTP stream."""
 
         message_params = cast(
             list[ChatCompletionMessageParam],
@@ -132,6 +132,8 @@ class OpenAICompatibleAdapter:
                 for message in messages
             ],
         )
+
+        stream = None
 
         try:
             stream = await self._client.chat.completions.create(
@@ -164,6 +166,10 @@ class OpenAICompatibleAdapter:
 
         except OpenAIError as error:
             raise self._translate_error(error) from error
+
+        finally:
+            if stream is not None:
+                await stream.close()
 
     async def close(self) -> None:
         """Close the underlying asynchronous HTTP client."""

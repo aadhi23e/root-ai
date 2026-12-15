@@ -27,16 +27,20 @@ class Settings(BaseSettings):
 
     api_v1_prefix: str = "/api/v1"
 
-    cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
+    cors_origins: list[str] = Field(
+        default_factory=lambda: ["http://localhost:5173"]
+    )
 
-    database_url: str = f"sqlite:///{(DATABASE_DIR / 'root_ai.db').resolve()}"
+    database_url: str = (
+        f"sqlite:///{(DATABASE_DIR / 'root_ai.db').resolve()}"
+    )
 
     jwt_secret_key: SecretStr = SecretStr(
         "development-only-secret-key-change-before-production-123456"
     )
     access_token_expire_minutes: int = Field(default=60, gt=0, le=60)
 
-    # Shared inference configuration.
+    # Shared timeout for inference providers.
     provider_timeout_seconds: float = Field(default=120.0, gt=0)
 
     # vLLM configuration.
@@ -46,14 +50,6 @@ class Settings(BaseSettings):
     # Ollama OpenAI-compatible API configuration.
     ollama_base_url: str = "http://localhost:11434/v1"
     ollama_api_key: SecretStr = SecretStr("ollama")
-
-    # Temporary compatibility for the existing generation API.
-    # Remove when the new generation implementation replaces it.
-    inference_base_url: str = "http://localhost:8001/v1"
-    inference_api_key: SecretStr = SecretStr("not-needed")
-    inference_model: str = "your-model-id"
-    inference_connect_timeout_seconds: float = Field(default=10.0, gt=0)
-    inference_read_timeout_seconds: float = Field(default=120.0, gt=0)
 
     @model_validator(mode="after")
     def validate_security_configuration(self) -> Settings:

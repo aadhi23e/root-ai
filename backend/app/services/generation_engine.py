@@ -17,7 +17,7 @@ from app.db.models.message import Message
 from app.db.models.model import Model
 from app.db.models.provider import Provider
 from app.db.models.user import User
-from app.db.session import SessionFactory as SessionFactoryLocal
+from app.db.session import SessionFactory
 from app.inference.base import InferenceProvider
 from app.inference.errors import ProviderError
 from app.inference.registry import provider_registry
@@ -27,10 +27,10 @@ from app.services import conversation_service
 
 logger = logging.getLogger(__name__)
 
-# Signals active streams inside this API process.
 _active_cancellations: dict[UUID, asyncio.Event] = {}
 
 TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
+ACTIVE_STATUSES = {"queued", "running"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +60,75 @@ def signal_cancellation(generation_id: UUID) -> None:
     event = _active_cancellations.get(generation_id)
     if event is not None:
         event.set()
+
+
+def recover_abandoned_generations() -> int:
+    """
+    Mark queued/running generations from a previous API process as failed.
+
+    This is intended for a single-worker deployment. A multi-worker deployment
+    needs worker ownership or leases before it can safely recover active rows.
+    """
+
+    recovered_count = 0
+
+    with SessionFactory() as session:
+        generations = list(
+            session.scalars(
+                select(Generation).where(
+                    Generation.status.in_(ACTIVE_STATUSES)
+                )
+            ).all()
+        )
+
+        for generation in generations:
+            last_sequence = (
+                session.scalar(
+                    select(func.max(GenerationEvent.sequence_number)).where(
+                        GenerationEvent.generation_id == generation.id
+                    )
+                )
+                or 0
+            )
+
+            generation.status = "failed"
+            generation.completed_at = utc_now()
+            generation.error_code = "backend_restarted"
+            generation.error_message = (
+                "The backend restarted before this generation finished. "
+                "Please retry the generation."
+            )
+
+            if generation.assistant_message_id is not None:
+                assistant = session.get(
+                    Message,
+                    generation.assistant_message_id,
+                )
+                if assistant is not None and assistant.status == "pending":
+                    assistant.status = "failed"
+
+            session.add(
+                GenerationEvent(
+                    generation_id=generation.id,
+                    sequence_number=last_sequence + 1,
+                    event_type="generation.failed",
+                    payload={
+                        "code": "backend_restarted",
+                        "message": generation.error_message,
+                    },
+                )
+            )
+
+            recovered_count += 1
+
+        if recovered_count:
+            session.commit()
+            logger.warning(
+                "Recovered %s abandoned generation(s) after backend startup.",
+                recovered_count,
+            )
+
+    return recovered_count
 
 
 def _resolve_model_and_provider(
@@ -161,7 +230,10 @@ def _load_conversation_history(
 
         query = query.where(
             (Message.created_at < target.created_at)
-            | ((Message.created_at == target.created_at) & (Message.id < target.id))
+            | (
+                (Message.created_at == target.created_at)
+                & (Message.id < target.id)
+            )
         )
 
     messages = session.scalars(
@@ -169,7 +241,8 @@ def _load_conversation_history(
     ).all()
 
     return [
-        ChatMessage(role=message.role, content=message.content) for message in messages
+        ChatMessage(role=message.role, content=message.content)
+        for message in messages
     ]
 
 
@@ -217,10 +290,9 @@ def _prepared_from_existing(
     session: Session,
     generation: Generation,
 ) -> PreparedGeneration:
-    """Prepare an existing generation for event replay."""
+    """Prepare an existing generation for persisted event replay."""
 
     model = session.get(Model, generation.model_id)
-
     if model is None:
         raise NotFoundError("Generation model not found.")
 
@@ -229,7 +301,6 @@ def _prepared_from_existing(
         if generation.user_message_id is not None
         else None
     )
-
     if user_message is None:
         raise ConflictError(
             "The original user message is unavailable.",
@@ -241,12 +312,8 @@ def _prepared_from_existing(
         generation.conversation_id,
         before_message_id=user_message.id,
     )
-
     history.append(
-        ChatMessage(
-            role="user",
-            content=user_message.content,
-        )
+        ChatMessage(role="user", content=user_message.content)
     )
 
     last_sequence = (
@@ -296,7 +363,7 @@ def _create_generation_for_message(
     active = session.scalar(
         select(Generation.id).where(
             Generation.conversation_id == conversation.id,
-            Generation.status.in_(["queued", "running"]),
+            Generation.status.in_(ACTIVE_STATUSES),
         )
     )
     if active is not None:
@@ -310,7 +377,9 @@ def _create_generation_for_message(
         conversation.id,
         before_message_id=user_message.id,
     )
-    history.append(ChatMessage(role="user", content=user_message.content))
+    history.append(
+        ChatMessage(role="user", content=user_message.content)
+    )
 
     assistant_message = Message(
         conversation_id=conversation.id,
@@ -448,14 +517,12 @@ def prepare_retry(
 ) -> PreparedGeneration:
     """Create a new generation using the original generation's settings."""
 
-    # Only terminal generations can be retried.
     if original.status not in TERMINAL_STATUSES:
         raise ConflictError(
             "Only a completed, failed, or cancelled generation can be retried.",
             "generation_not_terminal",
         )
 
-    # Verify conversation ownership.
     conversation = conversation_service.get_conversation(
         session,
         user,
@@ -468,17 +535,14 @@ def prepare_retry(
             "conversation_archived",
         )
 
-    # Retrieve the original user message.
     user_message = (
         session.get(Message, original.user_message_id)
         if original.user_message_id is not None
         else None
     )
-
     if user_message is None:
         raise NotFoundError("The original user message was not found.")
 
-    # Handle idempotency.
     if idempotency_key is not None:
         existing = session.scalar(
             select(Generation).where(
@@ -488,8 +552,6 @@ def prepare_retry(
         )
 
         if existing is not None:
-            # The key must belong to the same conversation,
-            # user message, and model.
             if (
                 existing.conversation_id != original.conversation_id
                 or existing.user_message_id != original.user_message_id
@@ -500,13 +562,8 @@ def prepare_retry(
                     "idempotency_key_conflict",
                 )
 
-            # Return the existing generation instead of creating another.
-            return _prepared_from_existing(
-                session,
-                existing,
-            )
+            return _prepared_from_existing(session, existing)
 
-    # Create a new generation using the original model and settings.
     try:
         return _create_generation_for_message(
             session,
@@ -571,25 +628,21 @@ def prepare_regeneration(
         if original.user_message_id is not None
         else None
     )
-
     if user_message is None:
         raise NotFoundError("The original user message was not found.")
 
-    # Reject regeneration if another generation is already running.
     active_generation = session.scalar(
         select(Generation.id).where(
             Generation.conversation_id == conversation.id,
-            Generation.status.in_(["queued", "running"]),
+            Generation.status.in_(ACTIVE_STATUSES),
         )
     )
-
     if active_generation is not None:
         raise ConflictError(
             "A generation is already active in this conversation.",
             "generation_already_active",
         )
 
-    # Supersede the previous assistant response and all later messages.
     now = utc_now()
 
     session.execute(
@@ -614,7 +667,6 @@ def prepare_regeneration(
     assistant_message.status = "superseded"
     assistant_message.updated_at = now
 
-    # Create a new assistant message and generation.
     try:
         return _create_generation_for_message(
             session,
@@ -669,8 +721,9 @@ def start_generation(
 
 
 def is_cancellation_requested(generation_id: UUID) -> bool:
-    with SessionFactoryLocal() as session:
+    with SessionFactory() as session:
         generation = session.get(Generation, generation_id)
+
         return (
             generation is None
             or generation.status in TERMINAL_STATUSES
@@ -735,6 +788,7 @@ def complete_generation(
         raise NotFoundError("Assistant message not found.")
 
     now = utc_now()
+
     assistant.content = content
     assistant.status = "completed"
 
@@ -768,6 +822,7 @@ def complete_generation(
     session.commit()
     session.refresh(generation)
     session.refresh(assistant)
+
     return generation, assistant
 
 
@@ -780,6 +835,7 @@ def fail_generation(
     sequence_number: int,
 ) -> None:
     generation = session.get(Generation, generation_id)
+
     if generation is None or generation.status in TERMINAL_STATUSES:
         return
 
@@ -799,7 +855,10 @@ def fail_generation(
         generation_id,
         sequence_number,
         "generation.failed",
-        {"code": error_code, "message": error_message},
+        {
+            "code": error_code,
+            "message": error_message[:2000],
+        },
     )
     session.commit()
 
@@ -811,6 +870,7 @@ def mark_generation_cancelled(
     sequence_number: int,
 ) -> None:
     generation = session.get(Generation, generation_id)
+
     if generation is None or generation.status in TERMINAL_STATUSES:
         return
 
@@ -821,6 +881,7 @@ def mark_generation_cancelled(
     if generation.assistant_message_id is not None:
         assistant = session.get(Message, generation.assistant_message_id)
         if assistant is not None:
+            # Keep the partial content already persisted.
             assistant.status = "failed"
 
     append_generation_event(
@@ -856,7 +917,9 @@ async def stream_provider_response(
     """Stream response chunks from the selected inference adapter."""
 
     if prepared.adapter is None:
-        raise RuntimeError("No inference adapter is available for this generation.")
+        raise RuntimeError(
+            "No inference adapter is available for this generation."
+        )
 
     async for chunk in prepared.adapter.stream_chat(
         model=prepared.model_identifier,
@@ -865,6 +928,3 @@ async def stream_provider_response(
         max_output_tokens=prepared.max_output_tokens,
     ):
         yield chunk
-
-
-# Imported at module level to avoid creating a second engine/session factory.
