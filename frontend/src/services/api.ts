@@ -405,6 +405,14 @@ export const api = {
     })
   },
 
+  deleteConversation: (conversationId: string) =>
+  request<void>(
+    `/api/v1/conversations/${conversationId}`,
+    {
+      method: 'DELETE',
+    },
+  ),
+
   getConversation(id: string): Promise<Conversation> {
     return request(`/api/v1/conversations/${encodeURIComponent(id)}`)
   },
