@@ -1,9 +1,10 @@
+
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from time import perf_counter
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Query
@@ -11,12 +12,14 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.core.exceptions import NotFoundError
 from app.db.models.conversation import Conversation
 from app.db.models.generation import Generation
 from app.db.models.generation_event import GenerationEvent
 from app.db.session import SessionFactory, get_db
 from app.dependencies.authentication import CurrentUser
 from app.inference.errors import ProviderError
+from app.inference.schemas import StreamChunk
 from app.schemas.generation import (
     GenerationEventListResponse,
     GenerationEventResponse,
@@ -41,14 +44,18 @@ def encode_sse(
     data: dict[str, object],
     sequence_number: int,
 ) -> str:
-    return f"id: {sequence_number}\nevent: {event}\ndata: {json.dumps(data)}\n\n"
+    return (
+        f"id: {sequence_number}\n"
+        f"event: {event}\n"
+        f"data: {json.dumps(data)}\n\n"
+    )
 
 
 async def _monitor_cancellation(
     generation_id: UUID,
     cancellation: asyncio.Event,
 ) -> None:
-    """Poll the database so cancellation also works across process-local signals."""
+    """Monitor database cancellation requests, including cross-process requests."""
 
     while not cancellation.is_set():
         await asyncio.sleep(0.25)
@@ -56,6 +63,39 @@ async def _monitor_cancellation(
         if generation_engine.is_cancellation_requested(generation_id):
             cancellation.set()
             return
+
+
+async def _cancel_pending_tasks(
+    *tasks: asyncio.Task[Any] | None,
+) -> None:
+    """Cancel and await outstanding tasks before releasing their resources."""
+
+    active_tasks = [task for task in tasks if task is not None]
+
+    for task in active_tasks:
+        if not task.done():
+            task.cancel()
+
+    if active_tasks:
+        await asyncio.gather(*active_tasks, return_exceptions=True)
+
+
+async def _close_provider_iterator(
+    provider_iterator: AsyncGenerator[StreamChunk, None] | None,
+    generation_id: UUID,
+) -> None:
+    """Close the provider stream without preventing generation cleanup."""
+
+    if provider_iterator is None:
+        return
+
+    try:
+        await provider_iterator.aclose()
+    except Exception:
+        logger.exception(
+            "Could not close provider stream: generation_id=%s",
+            generation_id,
+        )
 
 
 def _get_generation_events(
@@ -87,7 +127,7 @@ async def _replay_event_stream(
     generation_id: UUID,
     after_sequence: int = 0,
 ) -> AsyncIterator[str]:
-    """Replay persisted events and wait for new events while generation is active."""
+    """Replay persisted events without owning or cancelling the generation."""
 
     last_sequence = after_sequence
 
@@ -116,13 +156,14 @@ async def _replay_event_stream(
             "failed",
             "cancelled",
         }:
-            # Check once more before finishing, in case a final event was committed
-            # between the event query and the status query.
+            # Fetch once more to avoid missing a final event committed between
+            # the previous event query and the status query.
             final_events = _get_generation_events(
                 generation_id,
                 last_sequence,
                 100,
             )
+
             for event in final_events:
                 yield encode_sse(
                     event.event_type,
@@ -132,6 +173,8 @@ async def _replay_event_stream(
                     },
                     event.sequence_number,
                 )
+                last_sequence = event.sequence_number
+
             return
 
         await asyncio.sleep(0.25)
@@ -168,11 +211,16 @@ def stream_generation_response(
         sequence_number = prepared.next_sequence
 
         cancellation = generation_engine.register_cancellation(generation_id)
+
         monitor_task = asyncio.create_task(
             _monitor_cancellation(generation_id, cancellation)
         )
 
         with SessionFactory() as stream_session:
+            provider_iterator: AsyncGenerator[StreamChunk, None] | None = None
+            pending_next_task: asyncio.Task[StreamChunk] | None = None
+            pending_cancel_task: asyncio.Task[bool] | None = None
+
             try:
                 started = generation_engine.start_generation(
                     stream_session,
@@ -186,6 +234,7 @@ def stream_generation_response(
                         0,
                         sequence_number,
                     )
+
                     yield encode_sse(
                         "generation.cancelled",
                         {"generation_id": str(generation_id)},
@@ -218,18 +267,26 @@ def stream_generation_response(
 
                 provider_iterator = generation_engine.stream_provider_response(
                     prepared
-                ).__aiter__()
+                )
 
                 while True:
                     if cancellation.is_set():
-                        await provider_iterator.aclose()
-                        duration_ms = int((perf_counter() - started_at) * 1000)
+                        await _close_provider_iterator(
+                            provider_iterator,
+                            generation_id,
+                        )
+
+                        duration_ms = int(
+                            (perf_counter() - started_at) * 1000
+                        )
+
                         generation_engine.mark_generation_cancelled(
                             stream_session,
                             generation_id,
                             duration_ms,
                             sequence_number,
                         )
+
                         yield encode_sse(
                             "generation.cancelled",
                             {
@@ -240,54 +297,101 @@ def stream_generation_response(
                         )
                         return
 
-                    next_chunk = asyncio.ensure_future(anext(provider_iterator))
-                    cancel_wait = asyncio.create_task(cancellation.wait())
-
-                    done, _ = await asyncio.wait(  # _ is pending
-                        {next_chunk, cancel_wait},
-                        return_when=asyncio.FIRST_COMPLETED,
+                    pending_next_task = asyncio.create_task(
+                        anext(provider_iterator)
                     )
 
-                    if cancel_wait in done and cancellation.is_set():
-                        next_chunk.cancel()
-                        await asyncio.gather(
-                            next_chunk,
-                            return_exceptions=True,
-                        )
-                        await provider_iterator.aclose()
-
-                        duration_ms = int((perf_counter() - started_at) * 1000)
-                        generation_engine.mark_generation_cancelled(
-                            stream_session,
-                            generation_id,
-                            duration_ms,
-                            sequence_number,
-                        )
-                        yield encode_sse(
-                            "generation.cancelled",
-                            {
-                                "generation_id": str(generation_id),
-                                "duration_ms": duration_ms,
-                            },
-                            sequence_number,
-                        )
-                        return
-
-                    cancel_wait.cancel()
-                    await asyncio.gather(
-                        cancel_wait,
-                        return_exceptions=True,
+                    pending_cancel_task = asyncio.create_task(
+                        cancellation.wait()
                     )
 
                     try:
-                        chunk = next_chunk.result()
+                        done, _ = await asyncio.wait(
+                            {
+                                pending_next_task,
+                                pending_cancel_task,
+                            },
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+
+                    except asyncio.CancelledError:
+                        # The SSE client disconnected. Stop both child tasks
+                        # before allowing the provider stream to be closed.
+                        await _cancel_pending_tasks(
+                            pending_next_task,
+                            pending_cancel_task,
+                        )
+
+                        pending_next_task = None
+                        pending_cancel_task = None
+
+                        raise
+
+                    if (
+                        pending_cancel_task in done
+                        and cancellation.is_set()
+                    ):
+                        await _cancel_pending_tasks(
+                            pending_next_task,
+                            pending_cancel_task,
+                        )
+
+                        pending_next_task = None
+                        pending_cancel_task = None
+
+                        await _close_provider_iterator(
+                            provider_iterator,
+                            generation_id,
+                        )
+
+                        duration_ms = int(
+                            (perf_counter() - started_at) * 1000
+                        )
+
+                        generation_engine.mark_generation_cancelled(
+                            stream_session,
+                            generation_id,
+                            duration_ms,
+                            sequence_number,
+                        )
+
+                        yield encode_sse(
+                            "generation.cancelled",
+                            {
+                                "generation_id": str(generation_id),
+                                "duration_ms": duration_ms,
+                            },
+                            sequence_number,
+                        )
+                        return
+
+                    # The provider returned a chunk first. Stop waiting for
+                    # cancellation before processing that chunk.
+                    if pending_cancel_task is not None:
+                        pending_cancel_task.cancel()
+
+                        await asyncio.gather(
+                            pending_cancel_task,
+                            return_exceptions=True,
+                        )
+
+                        pending_cancel_task = None
+
+                    try:
+                        chunk = pending_next_task.result()
+
                     except StopAsyncIteration:
+                        pending_next_task = None
                         break
+
+                    pending_next_task = None
 
                     if chunk.input_tokens is not None:
                         input_tokens = chunk.input_tokens
+
                     if chunk.output_tokens is not None:
                         output_tokens = chunk.output_tokens
+
                     if chunk.finish_reason is not None:
                         finish_reason = chunk.finish_reason
 
@@ -300,6 +404,7 @@ def stream_generation_response(
                     generated_parts.append(chunk.content)
                     content = "".join(generated_parts)
 
+                    # Persist partial output as generation progresses.
                     generation_engine.update_generation_progress(
                         stream_session,
                         generation_id,
@@ -316,9 +421,13 @@ def stream_generation_response(
                         },
                         sequence_number,
                     )
+
                     sequence_number += 1
 
-                duration_ms = int((perf_counter() - started_at) * 1000)
+                duration_ms = int(
+                    (perf_counter() - started_at) * 1000
+                )
+
                 ttft_ms = (
                     int((first_token_at - started_at) * 1000)
                     if first_token_at is not None
@@ -327,16 +436,18 @@ def stream_generation_response(
 
                 content = "".join(generated_parts)
 
-                generation, assistant_message = generation_engine.complete_generation(
-                    stream_session,
-                    generation_id,
-                    content,
-                    duration_ms,
-                    ttft_ms,
-                    input_tokens,
-                    output_tokens,
-                    finish_reason,
-                    sequence_number,
+                generation, assistant_message = (
+                    generation_engine.complete_generation(
+                        stream_session,
+                        generation_id,
+                        content,
+                        duration_ms,
+                        ttft_ms,
+                        input_tokens,
+                        output_tokens,
+                        finish_reason,
+                        sequence_number,
+                    )
                 )
 
                 yield encode_sse(
@@ -345,11 +456,15 @@ def stream_generation_response(
                         "generation_id": str(generation.id),
                         "message": {
                             "id": str(assistant_message.id),
-                            "conversation_id": str(assistant_message.conversation_id),
+                            "conversation_id": str(
+                                assistant_message.conversation_id
+                            ),
                             "role": assistant_message.role,
                             "content": assistant_message.content,
                             "status": assistant_message.status,
-                            "created_at": assistant_message.created_at.isoformat(),
+                            "created_at": (
+                                assistant_message.created_at.isoformat()
+                            ),
                         },
                         "usage": {
                             "input_tokens": generation.input_tokens,
@@ -367,20 +482,43 @@ def stream_generation_response(
                 )
 
             except asyncio.CancelledError:
-                duration_ms = int((perf_counter() - started_at) * 1000)
+                # A disconnected SSE client must stop the actual generation,
+                # not just stop receiving its output.
+                cancellation.set()
+
+                await _cancel_pending_tasks(
+                    pending_next_task,
+                    pending_cancel_task,
+                )
+
+                pending_next_task = None
+                pending_cancel_task = None
+
+                await _close_provider_iterator(
+                    provider_iterator,
+                    generation_id,
+                )
+
+                duration_ms = int(
+                    (perf_counter() - started_at) * 1000
+                )
+
                 try:
                     stream_session.rollback()
+
                     generation_engine.mark_generation_cancelled(
                         stream_session,
                         generation_id,
                         duration_ms,
                         sequence_number,
                     )
+
                 except Exception:
                     logger.exception(
                         "Could not persist cancellation: generation_id=%s",
                         generation_id,
                     )
+
                 raise
 
             except ProviderError as exc:
@@ -389,8 +527,13 @@ def stream_generation_response(
                     generation_id,
                     exc.code,
                 )
-                duration_ms = int((perf_counter() - started_at) * 1000)
+
+                duration_ms = int(
+                    (perf_counter() - started_at) * 1000
+                )
+
                 stream_session.rollback()
+
                 generation_engine.fail_generation(
                     stream_session,
                     generation_id,
@@ -399,6 +542,7 @@ def stream_generation_response(
                     PUBLIC_PROVIDER_ERROR,
                     sequence_number,
                 )
+
                 yield encode_sse(
                     "generation.failed",
                     {
@@ -415,8 +559,13 @@ def stream_generation_response(
                     generation_id,
                     user_id,
                 )
-                duration_ms = int((perf_counter() - started_at) * 1000)
+
+                duration_ms = int(
+                    (perf_counter() - started_at) * 1000
+                )
+
                 stream_session.rollback()
+
                 generation_engine.fail_generation(
                     stream_session,
                     generation_id,
@@ -425,6 +574,7 @@ def stream_generation_response(
                     PUBLIC_GENERATION_ERROR,
                     sequence_number,
                 )
+
                 yield encode_sse(
                     "generation.failed",
                     {
@@ -436,11 +586,24 @@ def stream_generation_response(
                 )
 
             finally:
+                # Defensive cleanup for normal completion and unexpected errors.
+                await _cancel_pending_tasks(
+                    pending_next_task,
+                    pending_cancel_task,
+                )
+
+                await _close_provider_iterator(
+                    provider_iterator,
+                    generation_id,
+                )
+
                 monitor_task.cancel()
+
                 await asyncio.gather(
                     monitor_task,
                     return_exceptions=True,
                 )
+
                 generation_engine.unregister_cancellation(generation_id)
 
     return StreamingResponse(
@@ -474,7 +637,11 @@ def stream_generation_endpoint(
         data,
         idempotency_key,
     )
-    return stream_generation_response(prepared, current_user.id)
+
+    return stream_generation_response(
+        prepared,
+        current_user.id,
+    )
 
 
 @router.get(
@@ -491,6 +658,7 @@ def get_generation_endpoint(
         current_user,
         generation_id,
     )
+
     return GenerationResponse.model_validate(generation)
 
 
@@ -526,10 +694,17 @@ def list_generation_events_endpoint(
     has_more = len(events) > limit
     events = events[:limit]
 
-    last_sequence = events[-1].sequence_number if events else after_sequence
+    last_sequence = (
+        events[-1].sequence_number
+        if events
+        else after_sequence
+    )
 
     return GenerationEventListResponse(
-        items=[GenerationEventResponse.model_validate(event) for event in events],
+        items=[
+            GenerationEventResponse.model_validate(event)
+            for event in events
+        ],
         last_sequence=last_sequence,
         has_more=has_more,
     )
@@ -549,11 +724,14 @@ async def cancel_generation_endpoint(
         current_user,
         generation_id,
     )
+
     generation_engine.request_generation_cancellation(
         session,
         generation,
     )
+
     session.refresh(generation)
+
     return GenerationResponse.model_validate(generation)
 
 
@@ -574,13 +752,18 @@ def retry_generation_endpoint(
         current_user,
         generation_id,
     )
+
     prepared = generation_engine.prepare_retry(
         session,
         current_user,
         original,
         idempotency_key,
     )
-    return stream_generation_response(prepared, current_user.id)
+
+    return stream_generation_response(
+        prepared,
+        current_user.id,
+    )
 
 
 @router.get(
@@ -600,9 +783,8 @@ def list_conversation_generations_endpoint(
             Conversation.user_id == current_user.id,
         )
     )
-    if conversation is None:
-        from app.core.exceptions import NotFoundError
 
+    if conversation is None:
         raise NotFoundError("Conversation not found.")
 
     filters = [
@@ -611,7 +793,11 @@ def list_conversation_generations_endpoint(
     ]
 
     total = (
-        session.scalar(select(func.count()).select_from(Generation).where(*filters))
+        session.scalar(
+            select(func.count())
+            .select_from(Generation)
+            .where(*filters)
+        )
         or 0
     )
 
@@ -626,7 +812,10 @@ def list_conversation_generations_endpoint(
     )
 
     return GenerationListResponse(
-        items=[GenerationResponse.model_validate(item) for item in generations],
+        items=[
+            GenerationResponse.model_validate(item)
+            for item in generations
+        ],
         total=total,
         limit=limit,
         offset=offset,
