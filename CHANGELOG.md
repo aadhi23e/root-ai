@@ -77,6 +77,11 @@ All notable changes to Root AI are documented here.
 - SSE-based assistant response streaming.
 - Initial generation stop controls.
 - Dark and light theme support.
+- Conversation deletion from the sidebar with confirmation and API integration.
+- Retry controls for failed assistant generations.
+- Assistant response actions:
+  - Copy response.
+  - Like and dislike feedback controls.
 
 ### Changed
 
@@ -86,8 +91,13 @@ All notable changes to Root AI are documented here.
 - Backend lifespan now initializes and closes inference provider resources.
 - Frontend API configuration supports a configurable `VITE_API_BASE_URL`.
 - Frontend workspace layout now separates the scrollable message area from the chat composer.
+- Chat workspace layout improvements, including independent scrolling for the conversation list.
+- Sidebar navigation alignment and active conversation highlighting.
+- Global themed scrollbars for dark and light themes.
+- Generation stop handling to wait for backend cancellation confirmation before closing the stream.
 
 ### Fixed
 
 - Initial frontend and backend integration issues discovered during MVP implementation.
-
+- Sidebar conversation menu visibility and positioning.
+- Sidebar layout spacing and alignment issues.
