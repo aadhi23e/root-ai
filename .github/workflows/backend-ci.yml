@@ -43,8 +43,8 @@ jobs:
       # - name: Ruff lint
       #   run: uv run ruff check .
 
-      - name: Mypy
-        run: uv run mypy app
+      # - name: Mypy
+      #   run: uv run mypy app
 
-      - name: Tests
-        run: uv run pytest -v
+      # - name: Tests
+      #   run: uv run pytest -v

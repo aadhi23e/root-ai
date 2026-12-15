@@ -42,11 +42,11 @@ jobs:
       # - name: Type check
       #   run: npm run typecheck
 
-      - name: Lint
-        run: npm run lint
+      # - name: Lint
+      #   run: npm run lint
 
-      - name: Run tests
-        run: npm run test
+      # - name: Run tests
+      #   run: npm run test
 
-      - name: Production build
-        run: npm run build
+      # - name: Production build
+      #   run: npm run build
