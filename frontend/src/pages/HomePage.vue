@@ -69,7 +69,9 @@ const plannedFeatures = [
     <section class="grid gap-4 sm:grid-cols-2">
       <article class="surface-card p-5">
         <div class="flex items-center justify-between">
-          <p class="text-xs font-medium muted">Backend connection</p>
+          <p class="text-xs font-medium muted">
+            Backend connection
+          </p>
           <span
             class="status-dot"
             :class="monitor.status.value"
@@ -103,7 +105,10 @@ const plannedFeatures = [
           </div>
         </div>
 
-        <div v-if="monitor.error.value" class="mt-4 rounded-lg border border-red-400/20 bg-red-400/5 p-3 text-xs text-red-400">
+        <div
+          v-if="monitor.error.value"
+          class="mt-4 rounded-lg border border-red-400/20 bg-red-400/5 p-3 text-xs text-red-400"
+        >
           {{ monitor.error.value }}
         </div>
 
@@ -121,7 +126,9 @@ const plannedFeatures = [
       </article>
 
       <article class="surface-card p-5">
-        <p class="text-xs font-medium muted">Application information</p>
+        <p class="text-xs font-medium muted">
+          Application information
+        </p>
 
         <div class="mt-4 space-y-4">
           <div class="flex items-center justify-between gap-4">
@@ -154,7 +161,9 @@ const plannedFeatures = [
     <section>
       <div class="mb-4 flex items-center justify-between gap-4">
         <div>
-          <h2 class="text-lg font-semibold">Workspace roadmap</h2>
+          <h2 class="text-lg font-semibold">
+            Workspace roadmap
+          </h2>
           <p class="mt-1 text-xs muted">
             Capabilities planned for upcoming releases.
           </p>
@@ -172,12 +181,17 @@ const plannedFeatures = [
           class="surface-card flex items-start gap-4 p-4 transition-colors hover:border-[var(--accent-strong)]"
         >
           <div class="brand-mark !h-10 !w-10 !shrink-0">
-            <component :is="feature.icon" :size="19" />
+            <component
+              :is="feature.icon"
+              :size="19"
+            />
           </div>
 
           <div class="min-w-0 flex-1">
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <h3 class="text-sm font-semibold">{{ feature.title }}</h3>
+              <h3 class="text-sm font-semibold">
+                {{ feature.title }}
+              </h3>
               <span class="text-[10px] subtle">{{ feature.version }}</span>
             </div>
 
@@ -191,7 +205,9 @@ const plannedFeatures = [
 
     <section class="surface-card flex flex-wrap items-center justify-between gap-4 p-5">
       <div>
-        <h2 class="text-sm font-semibold">A workspace built to grow</h2>
+        <h2 class="text-sm font-semibold">
+          A workspace built to grow
+        </h2>
         <p class="mt-1 text-xs muted">
           Root AI is currently at its application foundation milestone.
         </p>

@@ -11,7 +11,9 @@ const monitor = useSharedBackendMonitor()
 <template>
   <div class="max-w-3xl space-y-7">
     <section>
-      <h1 class="text-2xl font-semibold tracking-tight">Settings</h1>
+      <h1 class="text-2xl font-semibold tracking-tight">
+        Settings
+      </h1>
       <p class="mt-2 text-sm muted">
         Application configuration and service connection information.
       </p>
@@ -24,8 +26,12 @@ const monitor = useSharedBackendMonitor()
         </div>
 
         <div>
-          <h2 class="text-sm font-semibold">Backend connection</h2>
-          <p class="mt-1 text-xs muted">FastAPI service configuration</p>
+          <h2 class="text-sm font-semibold">
+            Backend connection
+          </h2>
+          <p class="mt-1 text-xs muted">
+            FastAPI service configuration
+          </p>
         </div>
       </div>
 
@@ -47,7 +53,9 @@ const monitor = useSharedBackendMonitor()
 
         <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[var(--border)] p-4">
           <div>
-            <p class="text-xs font-medium">Connection status</p>
+            <p class="text-xs font-medium">
+              Connection status
+            </p>
             <div class="mt-2">
               <ConnectionStatus :status="monitor.status.value" />
             </div>
@@ -63,7 +71,10 @@ const monitor = useSharedBackendMonitor()
           </button>
         </div>
 
-        <div v-if="monitor.lastChecked.value" class="text-[11px] subtle">
+        <div
+          v-if="monitor.lastChecked.value"
+          class="text-[11px] subtle"
+        >
           Last checked:
           {{ monitor.lastChecked.value.toLocaleString() }}
         </div>
@@ -71,7 +82,9 @@ const monitor = useSharedBackendMonitor()
     </section>
 
     <section class="surface-card p-5">
-      <h2 class="text-sm font-semibold">Environment configuration</h2>
+      <h2 class="text-sm font-semibold">
+        Environment configuration
+      </h2>
 
       <div class="mt-4 space-y-3 text-xs">
         <div class="flex items-center justify-between gap-4">
