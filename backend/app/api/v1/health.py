@@ -1,3 +1,5 @@
+from typing import Literal
+
 from fastapi import APIRouter, HTTPException, status
 
 from app.core.config import settings
@@ -78,6 +80,8 @@ async def inference_health_check() -> InferenceHealthResponse:
     healthy_count = sum(
         1 for provider in provider_results if provider.healthy
     )
+
+    result_status: Literal["available", "degraded", "unavailable"]
 
     if healthy_count == len(provider_results) and provider_results:
         result_status = "available"
