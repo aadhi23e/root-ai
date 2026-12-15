@@ -282,6 +282,82 @@ async function reconcileGeneration(
   }
 }
 
+function delay(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, milliseconds)
+  })
+}
+
+async function waitForGenerationToFinish(
+  state: ConversationWorkspaceState,
+  initialGenerationId: string | null,
+  timeoutMs = 10_000,
+): Promise<boolean> {
+  const startedAt = Date.now()
+
+  let generationId = initialGenerationId
+  let cancellationRequested = false
+
+  while (Date.now() - startedAt < timeoutMs) {
+    if (!state.conversationId) {
+      return false
+    }
+
+    // The SSE stream may have delivered the ID while we were waiting.
+    generationId ??= state.generationId
+
+    if (!generationId) {
+      try {
+        const result = await api.getConversationGenerations(
+          state.conversationId,
+        )
+
+        const activeGeneration = result.items
+          .filter((item) => isActiveStatus(item.status))
+          .sort(
+            (a, b) =>
+              new Date(b.created_at).getTime() -
+              new Date(a.created_at).getTime(),
+          )[0]
+
+        if (activeGeneration) {
+          generationId = activeGeneration.id
+          state.generationId = generationId
+        }
+      } catch {
+        // Keep waiting; the request may still be establishing the generation.
+      }
+    }
+
+    if (generationId) {
+      if (!cancellationRequested) {
+        cancellationRequested = true
+
+        try {
+          await api.cancelGeneration(generationId)
+        } catch {
+          // It may have completed or been cancelled just before this request.
+          // The persisted status check below determines the actual outcome.
+        }
+      }
+
+      try {
+        const generation = await api.getGeneration(generationId)
+
+        if (isTerminalStatus(generation.status)) {
+          await reconcileGeneration(state, generation)
+          return true
+        }
+      } catch {
+        // A temporary polling failure is not confirmation of cancellation.
+      }
+    }
+
+    await delay(250)
+  }
+
+  return false
+}
 async function refreshRecoveredGeneration(
   state: ConversationWorkspaceState,
 ): Promise<void> {
@@ -784,26 +860,43 @@ async function stopGeneration(
 
   if (!isStateGenerating(state)) return
 
-  const generationId = state.generationId
   const controller = state.controller
 
-  state.generationStatus = 'cancelled'
   state.generationError = ''
-  state.isSending = false
 
-  stopRecoveryPolling(state)
+  try {
+    const stopped = await waitForGenerationToFinish(
+      state,
+      state.generationId,
+    )
 
-  // Request backend cancellation before disconnecting the SSE stream.
-  if (generationId) {
-    void api.cancelGeneration(generationId).catch(() => undefined)
+    if (!stopped) {
+      state.generationError =
+        'The backend has not confirmed that generation stopped. Please try again.'
+      return
+    }
+
+    // Only disconnect the stream after the backend confirms a terminal state.
+    controller?.abort()
+
+    // Do not overwrite completed or failed with cancelled.
+    if (isStateGenerating(state)) {
+      state.generationStatus = 'cancelled'
+    }
+
+    state.isSending = false
+    state.controller = null
+    state.generationRequestId = null
+
+    stopRecoveryPolling(state)
+
+    await reconcileAfterStream(state)
+  } catch (error) {
+    state.generationError =
+      error instanceof Error
+        ? `Could not stop generation: ${error.message}`
+        : 'Could not confirm generation cancellation.'
   }
-
-  controller?.abort()
-
-  state.controller = null
-  state.generationRequestId = null
-
-  await reconcileAfterStream(state)
 }
 
 async function retryGeneration(

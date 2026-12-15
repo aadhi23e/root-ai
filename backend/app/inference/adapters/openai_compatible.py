@@ -1,3 +1,5 @@
+
+import logging
 from collections.abc import AsyncIterator
 from typing import cast
 
@@ -17,6 +19,8 @@ from app.inference.schemas import (
     ProviderModel,
     StreamChunk,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class OpenAICompatibleAdapter:
@@ -120,7 +124,7 @@ class OpenAICompatibleAdapter:
         temperature: float,
         max_output_tokens: int,
     ) -> AsyncIterator[StreamChunk]:
-        """Stream a chat completion and always close its HTTP stream."""
+        """Stream a completion and close the HTTP stream on every exit path."""
 
         message_params = cast(
             list[ChatCompletionMessageParam],
@@ -169,7 +173,14 @@ class OpenAICompatibleAdapter:
 
         finally:
             if stream is not None:
-                await stream.close()
+                try:
+                    await stream.close()
+                except Exception:
+                    logger.warning(
+                        "Failed to close %s provider response stream.",
+                        self.adapter_key,
+                        exc_info=True,
+                    )
 
     async def close(self) -> None:
         """Close the underlying asynchronous HTTP client."""
