@@ -14,10 +14,7 @@ export interface LivenessResponse {
   status: 'alive'
 }
 
-export type BackendConnectionStatus =
-  | 'checking'
-  | 'online'
-  | 'offline'
+export type BackendConnectionStatus = 'checking' | 'online' | 'offline'
 
 export interface ApiErrorResponse {
   error?: {
@@ -127,6 +124,56 @@ export interface GenerationRequest {
   max_output_tokens: number
 }
 
+export type GenerationStatus =
+  | 'queued'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+
+export interface GenerationResponse {
+  id: string
+  user_id: string
+  conversation_id: string
+  status: GenerationStatus
+  model_id: string
+  provider_id: string
+  user_message_id: string | null
+  assistant_message_id: string | null
+  input_tokens: number | null
+  output_tokens: number | null
+  error_code: string | null
+  error_message: string | null
+  started_at: string | null
+  first_token_at: string | null
+  completed_at: string | null
+  time_to_first_token_ms: number | null
+  duration_ms: number | null
+  created_at: string
+  updated_at?: string
+}
+
+export interface GenerationEvent {
+  id: string
+  generation_id: string
+  sequence_number: number
+  event_type: string
+  payload: Record<string, unknown>
+  created_at: string
+}
+
+export interface GenerationEventListResponse {
+  items: GenerationEvent[]
+  total: number
+  limit?: number
+  offset?: number
+}
+
+export interface ConversationGenerationListResponse {
+  items: GenerationResponse[]
+  total: number
+}
+
 export interface GenerationStreamEvent {
   generation_id?: string
   conversation_id?: string
@@ -139,7 +186,6 @@ export interface GenerationStreamEvent {
   message_text?: string
   duration_ms?: number
 }
-
 
 export interface CollectionResponse<T> {
   items: T[]

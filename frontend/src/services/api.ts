@@ -1,8 +1,12 @@
 
 import type {
   ApiErrorResponse,
+  CollectionResponse,
   Conversation,
+  ConversationGenerationListResponse,
+  GenerationEventListResponse,
   GenerationRequest,
+  GenerationResponse,
   HealthResponse,
   LoginRequest,
   Message,
@@ -12,7 +16,6 @@ import type {
   RegisterRequest,
   TokenResponse,
   User,
-  CollectionResponse,
 } from '@/types/api'
 
 const API_BASE_URL = (
@@ -49,7 +52,7 @@ interface RequestOptions {
   signal?: AbortSignal
 }
 
-type StreamEventHandler = (
+export type StreamEventHandler = (
   event: string,
   payload: Record<string, unknown>,
 ) => void
@@ -103,6 +106,10 @@ async function request<T>(
 
   const abortFromCaller = () => controller.abort()
   options.signal?.addEventListener('abort', abortFromCaller)
+
+  if (options.signal?.aborted) {
+    controller.abort()
+  }
 
   try {
     let response: Response
@@ -184,6 +191,7 @@ async function streamGeneration(
           Accept: 'text/event-stream',
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
+          'Idempotency-Key': crypto.randomUUID(),
         },
         body: JSON.stringify(data),
         signal,
@@ -231,19 +239,20 @@ async function streamGeneration(
       if (line.startsWith('event:')) {
         event = line.slice(6).trim()
       } else if (line.startsWith('data:')) {
-        dataLines.push(line.slice(5).trim())
+        dataLines.push(line.slice(5).trimStart())
       }
     }
 
     if (dataLines.length === 0) return
 
-    const rawData = dataLines.join('\n')
-
     try {
-      const payload = JSON.parse(rawData) as Record<string, unknown>
+      const payload = JSON.parse(
+        dataLines.join('\n'),
+      ) as Record<string, unknown>
+
       onEvent(event, payload)
     } catch {
-      // Ignore malformed SSE payloads instead of breaking the stream.
+      // Ignore malformed events without terminating the stream.
     }
   }
 
@@ -275,6 +284,10 @@ async function streamGeneration(
 
     throw cause
   } finally {
+    if (signal.aborted) {
+      await reader.cancel().catch(() => undefined)
+    }
+
     reader.releaseLock()
   }
 }
@@ -284,7 +297,6 @@ export const api = {
     return API_BASE_URL
   },
 
-  // Generic HTTP methods retained for compatibility.
   get<T>(path: string, authenticated = true): Promise<T> {
     return request<T>(path, {
       method: 'GET',
@@ -323,14 +335,12 @@ export const api = {
     })
   },
 
-  // Health.
   getHealth(): Promise<HealthResponse> {
     return request<HealthResponse>('/api/v1/health', {
       authenticated: false,
     })
   },
 
-  // Authentication.
   register(data: RegisterRequest): Promise<User> {
     return request<User>('/api/v1/auth/register', {
       method: 'POST',
@@ -348,12 +358,9 @@ export const api = {
   },
 
   getCurrentUser(): Promise<User> {
-    return request<User>('/api/v1/auth/me', {
-      authenticated: true,
-    })
+    return request<User>('/api/v1/auth/me')
   },
 
-  // Conversations.
   getConversations(): Promise<PaginatedResponse<Conversation>> {
     return request('/api/v1/conversations?limit=100&offset=0')
   },
@@ -377,7 +384,6 @@ export const api = {
     )
   },
 
-  // Providers and models.
   getProviders(): Promise<CollectionResponse<Provider>> {
     return request('/api/v1/providers')
   },
@@ -386,11 +392,42 @@ export const api = {
     return request('/api/v1/models?enabled_only=true')
   },
 
-  // Generation.
   streamGeneration,
+
+  getGeneration(
+    generationId: string,
+  ): Promise<GenerationResponse> {
+    return request(`/api/v1/generations/${generationId}`)
+  },
+
+  getGenerationEvents(
+    generationId: string,
+    afterSequence = 0,
+    limit = 100,
+  ): Promise<GenerationEventListResponse> {
+    return request(
+      `/api/v1/generations/${generationId}/events?after_sequence=${afterSequence}&limit=${limit}`,
+    )
+  },
+
+  getConversationGenerations(
+    conversationId: string,
+  ): Promise<ConversationGenerationListResponse> {
+    return request(
+      `/api/v1/conversations/${conversationId}/generations`,
+    )
+  },
 
   cancelGeneration(generationId: string): Promise<unknown> {
     return request(`/api/v1/generations/${generationId}/cancel`, {
+      method: 'POST',
+    })
+  },
+
+  retryGeneration(
+    generationId: string,
+  ): Promise<void> {
+    return request(`/api/v1/generations/${generationId}/retry`, {
       method: 'POST',
     })
   },
