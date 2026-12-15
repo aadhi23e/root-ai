@@ -2,6 +2,7 @@
 <script setup lang="ts">
 import { nextTick, ref, watch } from 'vue'
 import { LoaderCircle, Sparkles } from 'lucide-vue-next'
+
 import type { Message } from '@/types/api'
 
 const props = defineProps<{
@@ -23,6 +24,9 @@ const container = ref<HTMLElement | null>(null)
 const isGenerating = () =>
   props.generationStatus === 'queued' ||
   props.generationStatus === 'running'
+
+const showAssistantDraft = () =>
+  isGenerating() || Boolean(props.assistantDraft)
 
 function scrollToBottom(): void {
   nextTick(() => {
@@ -113,12 +117,7 @@ watch(
       </article>
 
       <article
-        v-if="
-          isGenerating() ||
-            assistantDraft ||
-            generationStatus === 'cancelled' ||
-            generationStatus === 'failed'
-        "
+        v-if="showAssistantDraft()"
         class="message-row message-assistant"
       >
         <div class="message-bubble">
@@ -139,33 +138,34 @@ watch(
             <span>Root AI is thinking...</span>
           </div>
 
-          <template v-else>
-            <p class="whitespace-pre-wrap">
-              {{ assistantDraft }}
-              <span
-                v-if="isGenerating()"
-                class="stream-cursor"
-              >▋</span>
-            </p>
-          </template>
-
-          <div
-            v-if="generationStatus === 'cancelled'"
-            class="generation-status"
-            role="status"
+          <p
+            v-else
+            class="whitespace-pre-wrap"
           >
-            Generation stopped. The partial response is preserved.
-          </div>
-
-          <div
-            v-if="generationStatus === 'failed'"
-            class="generation-status"
-            role="alert"
-          >
-            {{ generationError || 'Generation failed.' }}
-          </div>
+            {{ assistantDraft }}
+            <span
+              v-if="isGenerating()"
+              class="stream-cursor"
+            >▋</span>
+          </p>
         </div>
       </article>
+
+      <div
+        v-if="generationStatus === 'cancelled'"
+        class="generation-status"
+        role="status"
+      >
+        Generation stopped. The partial response is preserved.
+      </div>
+
+      <div
+        v-if="generationStatus === 'failed'"
+        class="generation-status"
+        role="alert"
+      >
+        {{ generationError || 'Generation failed.' }}
+      </div>
     </div>
   </div>
 </template>

@@ -2,6 +2,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { ArrowUp, Square } from 'lucide-vue-next'
+
 import type { Model, Provider } from '@/types/api'
 
 const props = defineProps<{

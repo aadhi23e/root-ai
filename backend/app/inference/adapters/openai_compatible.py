@@ -37,6 +37,7 @@ class OpenAICompatibleAdapter:
             base_url=base_url,
             api_key=api_key,
             timeout=timeout_seconds,
+            max_retries=0,
         )
 
     def _translate_error(self, error: OpenAIError) -> ProviderError:
@@ -48,14 +49,21 @@ class OpenAICompatibleAdapter:
             )
 
         if isinstance(error, APIConnectionError):
+            code = (
+                "ollama_unavailable"
+                if self.adapter_key == "ollama"
+                else "provider_unavailable"
+            )
+
             return ProviderError(
                 "Could not connect to the inference provider.",
-                code="provider_unavailable",
+                code=code,
                 retryable=True,
             )
 
         if isinstance(error, APIStatusError):
             status_code = error.status_code
+
             return ProviderError(
                 f"The inference provider returned HTTP {status_code}.",
                 code="provider_http_error",
@@ -73,6 +81,7 @@ class OpenAICompatibleAdapter:
 
         try:
             response = await self._client.models.list()
+
             return [
                 ProviderModel(
                     identifier=model.id,
@@ -80,6 +89,7 @@ class OpenAICompatibleAdapter:
                 )
                 for model in response.data
             ]
+
         except OpenAIError as error:
             raise self._translate_error(error) from error
 
@@ -88,11 +98,13 @@ class OpenAICompatibleAdapter:
 
         try:
             models = await self.list_models()
+
             return ProviderHealth(
                 healthy=True,
                 provider=self.adapter_key,
                 model_count=len(models),
             )
+
         except ProviderError as error:
             return ProviderHealth(
                 healthy=False,

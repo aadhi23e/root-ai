@@ -178,7 +178,7 @@ export interface GenerationStreamEvent {
   generation_id?: string
   conversation_id?: string
   content?: string
-  message?: Message
+  message?: Message | string
   usage?: Record<string, unknown>
   metrics?: Record<string, unknown>
   finish_reason?: string

@@ -7,7 +7,9 @@ import {
   ref,
   watch,
 } from 'vue'
+
 import { useRoute, useRouter } from 'vue-router'
+
 import {
   MessageSquare,
   Sparkles,
@@ -45,6 +47,7 @@ const optionsError = ref('')
 
 const conversationId = computed<string | null>(() => {
   const value = route.params.conversationId
+
   return typeof value === 'string' ? value : null
 })
 
@@ -61,12 +64,6 @@ const currentModel = computed(() =>
     (model) => model.id === selectedModelId.value,
   ),
 )
-
-// const activeProviderModels = computed(() =>
-//   models.value.filter(
-//     (model) => model.provider_id === selectedProviderId.value,
-//   ),
-// )
 
 const isGenerating = computed(
   () =>
@@ -198,7 +195,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
-  // Leaving the chat workspace intentionally disconnects active streams.
+  // Leaving the chat workspace disconnects and cancels its active streams.
   disposeWorkspace()
 })
 </script>
@@ -246,6 +243,7 @@ onUnmounted(() => {
         "
       >
         <MessageSquare :size="18" />
+
         <span>
           <strong>Explore an idea</strong>
           <small>Think through a new concept.</small>
@@ -261,6 +259,7 @@ onUnmounted(() => {
         "
       >
         <Sparkles :size="18" />
+
         <span>
           <strong>Build something</strong>
           <small>Work through a coding problem.</small>

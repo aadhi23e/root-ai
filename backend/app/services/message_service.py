@@ -1,7 +1,7 @@
 import logging
 from uuid import UUID
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, update, case
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import ConflictError
@@ -72,7 +72,15 @@ def list_messages(
         session.scalars(
             select(Message)
             .where(*filters)
-            .order_by(Message.created_at.asc(), Message.id.asc())
+            .order_by(
+                Message.created_at.asc(),
+                case(
+                    (Message.role == "user", 0),
+                    (Message.role == "assistant", 1),
+                    else_=2,
+                ),
+                Message.id.asc(),
+            )
             .limit(limit)
             .offset(offset)
         ).all()

@@ -99,12 +99,14 @@ async function request<T>(
   }
 
   const controller = new AbortController()
+
   const timeout = setTimeout(
     () => controller.abort(),
     REQUEST_TIMEOUT_MS,
   )
 
   const abortFromCaller = () => controller.abort()
+
   options.signal?.addEventListener('abort', abortFromCaller)
 
   if (options.signal?.aborted) {
@@ -149,6 +151,7 @@ async function request<T>(
     }
 
     const contentType = response.headers.get('content-type')
+
     const payload = contentType?.includes('application/json')
       ? await response.json().catch(() => null)
       : null
@@ -164,11 +167,11 @@ async function request<T>(
   }
 }
 
-async function streamGeneration(
-  conversationId: string,
-  data: GenerationRequest,
+async function streamRequest(
+  path: string,
   signal: AbortSignal,
   onEvent: StreamEventHandler,
+  body?: unknown,
 ): Promise<void> {
   const token = localStorage.getItem(TOKEN_STORAGE_KEY)
 
@@ -180,23 +183,26 @@ async function streamGeneration(
     )
   }
 
+  const headers = new Headers({
+    Accept: 'text/event-stream',
+    Authorization: `Bearer ${token}`,
+  })
+
+  if (body !== undefined) {
+    headers.set('Content-Type', 'application/json')
+  }
+
+  headers.set('Idempotency-Key', crypto.randomUUID())
+
   let response: Response
 
   try {
-    response = await fetch(
-      `${API_BASE_URL}/api/v1/conversations/${conversationId}/generations/stream`,
-      {
-        method: 'POST',
-        headers: {
-          Accept: 'text/event-stream',
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-          'Idempotency-Key': crypto.randomUUID(),
-        },
-        body: JSON.stringify(data),
-        signal,
-      },
-    )
+    response = await fetch(`${API_BASE_URL}${path}`, {
+      method: 'POST',
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal,
+    })
   } catch (cause) {
     if (signal.aborted) {
       throw new DOMException('Generation aborted.', 'AbortError')
@@ -265,6 +271,7 @@ async function streamGeneration(
       buffer += decoder.decode(value, { stream: true })
 
       const blocks = buffer.split(/\r?\n\r?\n/)
+
       buffer = blocks.pop() ?? ''
 
       for (const block of blocks) {
@@ -290,6 +297,32 @@ async function streamGeneration(
 
     reader.releaseLock()
   }
+}
+
+async function streamGeneration(
+  conversationId: string,
+  data: GenerationRequest,
+  signal: AbortSignal,
+  onEvent: StreamEventHandler,
+): Promise<void> {
+  return streamRequest(
+    `/api/v1/conversations/${encodeURIComponent(conversationId)}/generations/stream`,
+    signal,
+    onEvent,
+    data,
+  )
+}
+
+async function streamRetryGeneration(
+  generationId: string,
+  signal: AbortSignal,
+  onEvent: StreamEventHandler,
+): Promise<void> {
+  return streamRequest(
+    `/api/v1/generations/${encodeURIComponent(generationId)}/retry`,
+    signal,
+    onEvent,
+  )
 }
 
 export const api = {
@@ -373,14 +406,14 @@ export const api = {
   },
 
   getConversation(id: string): Promise<Conversation> {
-    return request(`/api/v1/conversations/${id}`)
+    return request(`/api/v1/conversations/${encodeURIComponent(id)}`)
   },
 
   getMessages(
     conversationId: string,
   ): Promise<PaginatedResponse<Message>> {
     return request(
-      `/api/v1/conversations/${conversationId}/messages?limit=100&offset=0`,
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages?limit=100&offset=0`,
     )
   },
 
@@ -397,7 +430,9 @@ export const api = {
   getGeneration(
     generationId: string,
   ): Promise<GenerationResponse> {
-    return request(`/api/v1/generations/${generationId}`)
+    return request(
+      `/api/v1/generations/${encodeURIComponent(generationId)}`,
+    )
   },
 
   getGenerationEvents(
@@ -406,7 +441,7 @@ export const api = {
     limit = 100,
   ): Promise<GenerationEventListResponse> {
     return request(
-      `/api/v1/generations/${generationId}/events?after_sequence=${afterSequence}&limit=${limit}`,
+      `/api/v1/generations/${encodeURIComponent(generationId)}/events?after_sequence=${afterSequence}&limit=${limit}`,
     )
   },
 
@@ -414,21 +449,24 @@ export const api = {
     conversationId: string,
   ): Promise<ConversationGenerationListResponse> {
     return request(
-      `/api/v1/conversations/${conversationId}/generations`,
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/generations`,
     )
   },
 
   cancelGeneration(generationId: string): Promise<unknown> {
-    return request(`/api/v1/generations/${generationId}/cancel`, {
-      method: 'POST',
-    })
+    return request(
+      `/api/v1/generations/${encodeURIComponent(generationId)}/cancel`,
+      {
+        method: 'POST',
+      },
+    )
   },
 
   retryGeneration(
     generationId: string,
+    signal: AbortSignal,
+    onEvent: StreamEventHandler,
   ): Promise<void> {
-    return request(`/api/v1/generations/${generationId}/retry`, {
-      method: 'POST',
-    })
+    return streamRetryGeneration(generationId, signal, onEvent)
   },
 }

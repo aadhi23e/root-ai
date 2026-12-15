@@ -38,6 +38,32 @@ DatabaseSession = Annotated[Session, Depends(get_db)]
 PUBLIC_PROVIDER_ERROR = "The inference provider could not complete the request."
 PUBLIC_GENERATION_ERROR = "The AI response could not be completed."
 
+def get_public_provider_error(code: str) -> str:
+    """Return a safe, user-facing message for a provider error."""
+
+    messages = {
+        "ollama_unavailable": (
+            "Ollama is unavailable. Make sure the Ollama service "
+            "is running, then try again."
+        ),
+        "provider_unavailable": (
+            "The inference provider is unavailable. "
+            "Check that its service is running, then try again."
+        ),
+        "provider_timeout": (
+            "The inference provider took too long to respond. "
+            "Try again."
+        ),
+        "provider_http_error": (
+            "The inference provider rejected or could not process "
+            "the request. Check the provider configuration and try again."
+        ),
+    }
+
+    return messages.get(
+        code,
+        "The inference provider could not complete the request.",
+    )
 
 def encode_sse(
     event: str,
@@ -534,12 +560,14 @@ def stream_generation_response(
 
                 stream_session.rollback()
 
+                public_message = get_public_provider_error(exc.code)
+
                 generation_engine.fail_generation(
                     stream_session,
                     generation_id,
                     duration_ms,
                     exc.code,
-                    PUBLIC_PROVIDER_ERROR,
+                    public_message,
                     sequence_number,
                 )
 
@@ -548,7 +576,7 @@ def stream_generation_response(
                     {
                         "generation_id": str(generation_id),
                         "code": exc.code,
-                        "message": PUBLIC_PROVIDER_ERROR,
+                        "message": public_message,
                     },
                     sequence_number,
                 )

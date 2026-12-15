@@ -957,7 +957,7 @@ a {
 }
 
 .message-list {
-  width: min(100%, 800px);
+  width: min(100%, 1200px);
   margin: 0 auto;
 }
 
@@ -1275,4 +1275,231 @@ a {
 .chat-workspace {
   height: 100%;
   min-height: 0;
+}
+
+
+.sidebar {
+  transition:
+    width 180ms ease,
+    min-width 180ms ease;
+}
+
+/* Collapsed sidebar dimensions */
+.sidebar.sidebar-collapsed {
+  width: 76px !important;
+  min-width: 76px !important;
+  max-width: 76px !important;
+}
+
+/* Keep the brand icon and toggle in separate rows */
+.sidebar-collapsed .sidebar-brand {
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  position: static;
+  gap: 10px;
+  padding: 12px 8px;
+}
+
+.sidebar-collapsed .brand-mark {
+  flex-shrink: 0;
+}
+
+.sidebar-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.sidebar-collapsed .sidebar-toggle {
+  position: static;
+  transform: none;
+  width: 34px;
+  height: 34px;
+}
+
+/* Navigation alignment */
+.sidebar-collapsed .sidebar-navigation {
+  padding-left: 8px;
+  padding-right: 8px;
+}
+
+.sidebar-collapsed .new-chat-button,
+.sidebar-collapsed .nav-link,
+.sidebar-collapsed .conversation-heading {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  padding-left: 0;
+  padding-right: 0;
+}
+
+.sidebar-collapsed .conversation-heading {
+  display: flex;
+}
+
+/* Footer alignment */
+.sidebar-collapsed .sidebar-footer {
+  padding-left: 8px;
+  padding-right: 8px;
+}
+
+.sidebar-collapsed .sidebar-user {
+  justify-content: center;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sidebar-logout-collapsed {
+  margin: 0 auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sidebar {
+    transition: none;
+  }
+}
+
+
+/* =========================================================
+   Root AI — Sidebar collapse layout
+   Must remain at the END of main.css
+   ========================================================= */
+
+/* Desktop and tablet */
+@media (min-width: 641px) {
+  /* Keep the existing fixed-sidebar architecture. */
+  .app-shell > .sidebar {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    right: auto;
+
+    width: 250px;
+    min-width: 250px;
+    max-width: 250px;
+    flex: 0 0 250px;
+
+    overflow: hidden;
+
+    transition:
+      width 180ms ease,
+      min-width 180ms ease,
+      max-width 180ms ease;
+  }
+
+  .app-shell > .main-area {
+    width: auto;
+    min-width: 0;
+    margin-left: 250px;
+
+    transition: margin-left 180ms ease;
+  }
+
+  /* Tablet expanded state */
+  @media (max-width: 900px) {
+    .app-shell > .sidebar {
+      width: 215px;
+      min-width: 215px;
+      max-width: 215px;
+      flex-basis: 215px;
+    }
+
+    .app-shell > .main-area {
+      margin-left: 215px;
+    }
+  }
+
+  /* Collapsed state overrides the expanded dimensions. */
+  .app-shell.sidebar-collapsed > .sidebar {
+    width: 76px !important;
+    min-width: 76px !important;
+    max-width: 76px !important;
+    flex: 0 0 76px !important;
+  }
+
+  .app-shell.sidebar-collapsed > .main-area {
+    margin-left: 76px !important;
+  }
+
+  /* Brand: keep the icon and toggle separate. */
+  .app-shell.sidebar-collapsed > .sidebar .sidebar-brand {
+    min-height: auto;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    gap: 10px;
+    padding: 12px 8px;
+  }
+
+  .app-shell.sidebar-collapsed > .sidebar .brand-mark {
+    flex-shrink: 0;
+  }
+
+  .app-shell.sidebar-collapsed > .sidebar .sidebar-toggle {
+    position: static;
+    transform: none;
+    width: 34px;
+    height: 34px;
+  }
+
+  /* Navigation icons */
+  .app-shell.sidebar-collapsed > .sidebar .sidebar-navigation {
+    padding-right: 8px;
+    padding-left: 8px;
+  }
+
+  .app-shell.sidebar-collapsed > .sidebar .new-chat-button,
+  .app-shell.sidebar-collapsed > .sidebar .nav-link,
+  .app-shell.sidebar-collapsed > .sidebar .conversation-heading {
+    justify-content: center;
+    padding-right: 0;
+    padding-left: 0;
+  }
+
+  /* Account footer */
+  .app-shell.sidebar-collapsed > .sidebar .sidebar-footer {
+    padding-right: 8px;
+    padding-left: 8px;
+  }
+
+  .app-shell.sidebar-collapsed > .sidebar .sidebar-user {
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .app-shell.sidebar-collapsed > .sidebar .sidebar-logout-collapsed {
+    margin: 0 auto;
+  }
+}
+
+/* Mobile: preserve the existing 64px static sidebar. */
+@media (max-width: 640px) {
+  .app-shell > .sidebar {
+    position: static;
+    inset: auto;
+    width: 64px;
+    min-width: 64px;
+    max-width: 64px;
+    flex: 0 0 64px;
+  }
+
+  .app-shell > .main-area {
+    margin-left: 0;
+  }
+
+  /* The mobile sidebar is already icon-only. */
+  .app-shell > .sidebar .sidebar-toggle {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-shell > .sidebar,
+  .app-shell > .main-area {
+    transition: none;
+  }
 }

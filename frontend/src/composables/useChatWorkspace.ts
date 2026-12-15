@@ -1,32 +1,43 @@
 
 import { computed, reactive } from 'vue'
+
 import { ApiError, api } from '@/services/api'
+
 import type {
   Conversation,
   GenerationEvent,
+  GenerationResponse,
   GenerationStatus,
   Message,
   Model,
 } from '@/types/api'
 
 const NEW_CHAT_KEY = '__new_chat__'
+const RECOVERY_INTERVAL_MS = 1500
 
 export interface ConversationWorkspaceState {
   conversationId: string | null
   messages: Message[]
   draft: string
   assistantDraft: string
+
   generationId: string | null
   generationStatus: GenerationStatus | 'idle'
+
   isLoadingHistory: boolean
   isSending: boolean
   isLoaded: boolean
+
   errorMessage: string
   generationError: string
+
   controller: AbortController | null
   loadPromise: Promise<void> | null
   generationRequestId: string | null
+
   recoveryTimer: ReturnType<typeof setInterval> | null
+  lastEventSequence: number
+  isRecovering: boolean
 }
 
 const states = reactive(
@@ -43,18 +54,25 @@ function createState(
     messages: [],
     draft: '',
     assistantDraft: '',
+
     generationId: null,
     generationStatus: 'idle',
+
     isLoadingHistory: false,
     isSending: false,
     isLoaded: false,
+
     errorMessage: '',
     generationError: '',
+
     controller: null,
     loadPromise: null,
     generationRequestId: null,
+
     recoveryTimer: null,
-  })
+    lastEventSequence: 0,
+    isRecovering: false,
+  }) as ConversationWorkspaceState
 }
 
 function getState(key: string): ConversationWorkspaceState {
@@ -86,6 +104,35 @@ function isTerminalStatus(status: GenerationStatus): boolean {
   )
 }
 
+function sortMessages(messages: Message[]): void {
+  const roleOrder: Record<string, number> = {
+    system: 0,
+    user: 1,
+    assistant: 2,
+    tool: 3,
+  }
+
+  messages.sort((a, b) => {
+    const timeDifference =
+      new Date(a.created_at).getTime() -
+      new Date(b.created_at).getTime()
+
+    if (timeDifference !== 0) {
+      return timeDifference
+    }
+
+    const roleDifference =
+      (roleOrder[a.role] ?? 4) -
+      (roleOrder[b.role] ?? 4)
+
+    if (roleDifference !== 0) {
+      return roleDifference
+    }
+
+    return a.id.localeCompare(b.id)
+  })
+}
+
 function upsertMessage(
   state: ConversationWorkspaceState,
   message: Message,
@@ -100,26 +147,18 @@ function upsertMessage(
     state.messages.push(message)
   }
 
-  state.messages.sort((a, b) => {
-    const timeDifference =
-      new Date(a.created_at).getTime() -
-      new Date(b.created_at).getTime()
-
-    if (timeDifference !== 0) return timeDifference
-
-    return a.id.localeCompare(b.id)
-  })
+  sortMessages(state.messages)
 }
 
 function createOptimisticMessage(
   conversationId: string,
-  role: 'user' | 'assistant',
+  role: 'user',
   content: string,
 ): Message {
   const now = new Date().toISOString()
 
   return {
-    id: crypto.randomUUID(),
+    id: `optimistic-${crypto.randomUUID()}`,
     conversation_id: conversationId,
     role,
     content,
@@ -161,6 +200,22 @@ async function refreshConversations(): Promise<void> {
   )
 }
 
+async function refreshMessages(
+  state: ConversationWorkspaceState,
+): Promise<void> {
+  if (!state.conversationId) return
+
+  const result = await api.getMessages(state.conversationId)
+
+  state.messages.splice(
+    0,
+    state.messages.length,
+    ...result.items,
+  )
+
+  state.isLoaded = true
+}
+
 function stopRecoveryPolling(
   state: ConversationWorkspaceState,
 ): void {
@@ -168,6 +223,8 @@ function stopRecoveryPolling(
     clearInterval(state.recoveryTimer)
     state.recoveryTimer = null
   }
+
+  state.isRecovering = false
 }
 
 function applyRecoveredEvent(
@@ -190,6 +247,39 @@ function applyRecoveredEvent(
       state.generationId = id
     }
   }
+
+  state.lastEventSequence = Math.max(
+    state.lastEventSequence,
+    event.sequence_number,
+  )
+}
+
+async function reconcileGeneration(
+  state: ConversationWorkspaceState,
+  generation: GenerationResponse,
+): Promise<void> {
+  state.generationStatus = generation.status
+
+  if (generation.status === 'failed') {
+    state.generationError =
+      generation.error_message ?? 'The generation failed.'
+  } else if (generation.status === 'cancelled') {
+    state.generationError = ''
+  } else if (generation.status === 'completed') {
+    state.generationError = ''
+  }
+
+  if (isTerminalStatus(generation.status)) {
+    stopRecoveryPolling(state)
+
+    try {
+      await refreshMessages(state)
+    } catch {
+      // Preserve the current view if reconciliation cannot reach the API.
+    }
+
+    void refreshConversations()
+  }
 }
 
 async function refreshRecoveredGeneration(
@@ -197,40 +287,47 @@ async function refreshRecoveredGeneration(
 ): Promise<void> {
   const generationId = state.generationId
 
-  if (!generationId || !state.conversationId) return
+  if (
+    !generationId ||
+    !state.conversationId ||
+    state.isRecovering
+  ) {
+    return
+  }
+
+  state.isRecovering = true
 
   try {
-    const generation = await api.getGeneration(generationId)
+    const [eventResult, generation] = await Promise.all([
+      api.getGenerationEvents(
+        generationId,
+        state.lastEventSequence,
+        100,
+      ),
+      api.getGeneration(generationId),
+    ])
 
-    if (generation.conversation_id !== state.conversationId) {
+    if (
+      generation.conversation_id !== state.conversationId ||
+      generation.id !== state.generationId
+    ) {
       stopRecoveryPolling(state)
       return
     }
 
-    state.generationStatus = generation.status
+    const newEvents = [...eventResult.items].sort(
+      (a, b) => a.sequence_number - b.sequence_number,
+    )
 
-    if (isTerminalStatus(generation.status)) {
-      stopRecoveryPolling(state)
-
-      const messageResult = await api.getMessages(
-        state.conversationId,
-      )
-
-      state.messages.splice(
-        0,
-        state.messages.length,
-        ...messageResult.items,
-      )
-
-      if (generation.status === 'failed') {
-        state.generationError =
-          generation.error_message ?? 'The generation failed.'
-      }
-
-      return
+    for (const event of newEvents) {
+      applyRecoveredEvent(state, event)
     }
+
+    await reconcileGeneration(state, generation)
   } catch {
-    // Recovery is best-effort. Keep the conversation usable.
+    // Recovery is best-effort. The persisted conversation remains available.
+  } finally {
+    state.isRecovering = false
   }
 }
 
@@ -241,13 +338,13 @@ function startRecoveryPolling(
 
   state.recoveryTimer = setInterval(() => {
     void refreshRecoveredGeneration(state)
-  }, 1500)
+  }, RECOVERY_INTERVAL_MS)
 }
 
 async function recoverConversationGeneration(
   state: ConversationWorkspaceState,
 ): Promise<void> {
-  if (!state.conversationId) return
+  if (!state.conversationId || state.controller) return
 
   try {
     const result = await api.getConversationGenerations(
@@ -266,6 +363,9 @@ async function recoverConversationGeneration(
 
     state.generationId = activeGeneration.id
     state.generationStatus = activeGeneration.status
+    state.generationError = ''
+    state.assistantDraft = ''
+    state.lastEventSequence = 0
 
     const eventResult = await api.getGenerationEvents(
       activeGeneration.id,
@@ -273,17 +373,17 @@ async function recoverConversationGeneration(
       500,
     )
 
-    state.assistantDraft = ''
-
-    for (const event of [...eventResult.items].sort(
+    const events = [...eventResult.items].sort(
       (a, b) => a.sequence_number - b.sequence_number,
-    )) {
+    )
+
+    for (const event of events) {
       applyRecoveredEvent(state, event)
     }
 
     startRecoveryPolling(state)
   } catch {
-    // The conversation history remains available even if recovery fails.
+    // Conversation history is still usable if generation recovery fails.
   }
 }
 
@@ -364,6 +464,22 @@ async function createConversationForMessage(
   return conversation
 }
 
+async function reconcileAfterStream(
+  state: ConversationWorkspaceState,
+): Promise<void> {
+  try {
+    await refreshMessages(state)
+
+    // The database now contains the authoritative assistant response.
+    // Clear the streamed copy so it cannot be rendered a second time.
+    state.assistantDraft = ''
+  } catch {
+    // Keep the streamed response visible if the refresh fails.
+  }
+
+  void refreshConversations()
+}
+
 function handleStreamEvent(
   state: ConversationWorkspaceState,
   conversationId: string,
@@ -386,10 +502,7 @@ function handleStreamEvent(
 
     if (typeof id !== 'string' || !id) return
 
-    if (
-      state.generationId &&
-      state.generationId !== id
-    ) {
+    if (state.generationId && state.generationId !== id) {
       return
     }
 
@@ -418,53 +531,147 @@ function handleStreamEvent(
 
     if (
       message &&
+      typeof message === 'object' &&
       message.conversation_id === conversationId
     ) {
       upsertMessage(state, message)
-    } else if (state.assistantDraft) {
-      const fallback = createOptimisticMessage(
-        conversationId,
-        'assistant',
-        state.assistantDraft,
-      )
-
-      fallback.status = 'completed'
-      upsertMessage(state, fallback)
     }
 
     state.assistantDraft = ''
     state.generationStatus = 'completed'
     state.generationError = ''
     state.isSending = false
-    state.controller = null
-    state.generationRequestId = null
+
     stopRecoveryPolling(state)
 
-    void refreshConversations()
+    void reconcileAfterStream(state)
     return
   }
 
   if (event === 'generation.failed') {
     state.generationStatus = 'failed'
     state.generationError = String(
-      payload.message ?? 'The generation failed.',
+      payload.message ??
+        payload.message_text ??
+        'The generation failed.',
     )
     state.isSending = false
-    state.controller = null
-    state.generationRequestId = null
+
     stopRecoveryPolling(state)
+
+    void reconcileAfterStream(state)
     return
   }
 
   if (event === 'generation.cancelled') {
     state.generationStatus = 'cancelled'
+    state.generationError = ''
     state.isSending = false
-    state.controller = null
-    state.generationRequestId = null
+
     stopRecoveryPolling(state)
+
+    void reconcileAfterStream(state)
   }
 }
 
+function isStateGenerating(
+  state: ConversationWorkspaceState,
+): boolean {
+  return (
+    state.generationStatus === 'queued' ||
+    state.generationStatus === 'running'
+  )
+}
+
+async function runGenerationStream(
+  state: ConversationWorkspaceState,
+  conversationId: string,
+  requestId: string,
+  controller: AbortController,
+  stream: (
+    signal: AbortSignal,
+    onEvent: (
+      event: string,
+      payload: Record<string, unknown>,
+    ) => void,
+  ) => Promise<void>,
+): Promise<void> {
+  try {
+    await stream(
+      controller.signal,
+      (event, payload) => {
+        if (state.generationRequestId !== requestId) return
+
+        handleStreamEvent(
+          state,
+          conversationId,
+          event,
+          payload,
+        )
+      },
+    )
+
+    if (
+      state.generationRequestId === requestId &&
+      !isTerminalStatus(
+        state.generationStatus as GenerationStatus,
+      )
+    ) {
+      if (state.generationId) {
+        try {
+          const generation = await api.getGeneration(
+            state.generationId,
+          )
+
+          await reconcileGeneration(state, generation)
+        } catch {
+          state.generationStatus = 'failed'
+          state.generationError =
+            'The response stream ended unexpectedly.'
+        }
+      } else {
+        state.generationStatus = 'failed'
+        state.generationError =
+          'The response stream ended before generation started.'
+      }
+    }
+  } catch (error) {
+    if (state.generationRequestId !== requestId) return
+
+    if (
+      error instanceof DOMException &&
+      error.name === 'AbortError'
+    ) {
+      if (isActiveStatus(
+        state.generationStatus as GenerationStatus,
+      )) {
+        state.generationStatus = 'cancelled'
+      }
+    } else {
+      state.generationStatus = 'failed'
+      state.generationError =
+        error instanceof ApiError
+          ? error.message
+          : error instanceof Error
+            ? error.message
+            : 'Unable to generate a response.'
+    }
+
+    await reconcileAfterStream(state)
+  } finally {
+    if (state.generationRequestId === requestId) {
+      state.isSending = false
+      state.controller = null
+      state.generationRequestId = null
+
+      if (state.generationStatus === 'queued') {
+        state.generationStatus = 'failed'
+        state.generationError =
+          'Generation ended before it started.'
+      }
+    }
+  }
+}
 
 async function sendMessage(
   conversationId: string | null,
@@ -475,177 +682,164 @@ async function sendMessage(
   const content = initialState.draft.trim()
 
   if (!content || !model.id) return null
+  if (isStateGenerating(initialState)) return null
 
-  if (
-    initialState.generationStatus === 'queued' ||
-    initialState.generationStatus === 'running'
-  ) {
-    return null
-  }
+  const requestId = crypto.randomUUID()
 
+  initialState.generationRequestId = requestId
   initialState.errorMessage = ''
   initialState.generationError = ''
   initialState.assistantDraft = ''
   initialState.generationId = null
+  initialState.lastEventSequence = 0
   initialState.generationStatus = 'queued'
   initialState.isSending = true
   initialState.draft = ''
 
   let targetConversationId = conversationId
   let targetState = initialState
-  let requestId: string | null = null
 
   try {
     if (!targetConversationId) {
       const conversation = await createConversationForMessage(content)
+
       targetConversationId = conversation.id
       targetState = getStateForConversation(targetConversationId)
 
       onConversationCreated?.(targetConversationId)
     }
 
+    if (targetState.generationRequestId !== requestId) {
+      return targetConversationId
+    }
+
     targetState.conversationId = targetConversationId
     targetState.isLoaded = true
 
-    const userMessage = createOptimisticMessage(
-      targetConversationId,
-      'user',
-      content,
+    // This is temporary UI state only. The backend generation endpoint
+    // creates and persists the actual user message.
+    upsertMessage(
+      targetState,
+      createOptimisticMessage(
+        targetConversationId,
+        'user',
+        content,
+      ),
     )
 
-    upsertMessage(targetState, userMessage)
-
     const controller = new AbortController()
-    requestId = crypto.randomUUID()
 
     targetState.controller = controller
     targetState.generationRequestId = requestId
     targetState.isSending = true
     targetState.generationStatus = 'queued'
 
-    await api.streamGeneration(
+    await runGenerationStream(
+      targetState,
       targetConversationId,
-      {
-        message: content,
-        model_id: model.id,
-        temperature: 0.7,
-        max_output_tokens: model.max_output_tokens || 1024,
-      },
-      controller.signal,
-      (event, payload) => {
-        if (targetState.generationRequestId !== requestId) return
-        if (targetConversationId === null) return
-        
-        handleStreamEvent(
-          targetState,
-          targetConversationId,
-          event,
-          payload,
-        )
-      },
+      requestId,
+      controller,
+      (signal, onEvent) =>
+        api.streamGeneration(
+          targetConversationId!,
+          {
+            message: content,
+            model_id: model.id,
+            temperature: 0.7,
+            max_output_tokens: model.max_output_tokens || 1024,
+          },
+          signal,
+          onEvent,
+        ),
     )
-
-    if (
-      targetState.generationRequestId === requestId &&
-      !isTerminalStatus(
-        targetState.generationStatus as GenerationStatus,
-      )
-    ) {
-      targetState.generationStatus = 'failed'
-      targetState.generationError =
-        'The response stream ended without a terminal event.'
-    }
 
     return targetConversationId
   } catch (error) {
-    if (requestId && targetState.generationRequestId !== requestId) {
-      return targetConversationId
-    }
-
-    if (
-      error instanceof DOMException &&
-      error.name === 'AbortError'
-    ) {
-      targetState.generationStatus = 'cancelled'
-    } else {
+    if (targetState.generationRequestId === requestId) {
       targetState.generationStatus = 'failed'
       targetState.generationError =
         error instanceof ApiError
           ? error.message
           : error instanceof Error
             ? error.message
-            : 'Unable to generate a response.'
-    }
+            : 'Unable to start generation.'
 
-    return targetConversationId
-  } finally {
-    if (
-      !requestId ||
-      targetState.generationRequestId === requestId
-    ) {
       targetState.isSending = false
       targetState.controller = null
       targetState.generationRequestId = null
 
-      if (targetState.generationStatus === 'queued') {
-        targetState.generationStatus = 'failed'
-        targetState.generationError =
-          'Generation ended before it started.'
+      if (targetConversationId) {
+        await reconcileAfterStream(targetState)
       }
     }
+
+    return targetConversationId
   }
 }
-
 
 async function stopGeneration(
   conversationId: string,
 ): Promise<void> {
   const state = getStateForConversation(conversationId)
-  const generationId = state.generationId
 
-  if (
-    state.generationStatus !== 'running' &&
-    state.generationStatus !== 'queued'
-  ) {
-    return
-  }
+  if (!isStateGenerating(state)) return
+
+  const generationId = state.generationId
+  const controller = state.controller
 
   state.generationStatus = 'cancelled'
+  state.generationError = ''
   state.isSending = false
 
-  // Abort only this conversation's stream.
-  state.controller?.abort()
+  stopRecoveryPolling(state)
 
+  // Request backend cancellation before disconnecting the SSE stream.
   if (generationId) {
-    try {
-      await api.cancelGeneration(generationId)
-    } catch {
-      // The disconnected stream also triggers backend cancellation.
-    }
+    void api.cancelGeneration(generationId).catch(() => undefined)
   }
+
+  controller?.abort()
 
   state.controller = null
   state.generationRequestId = null
-  stopRecoveryPolling(state)
+
+  await reconcileAfterStream(state)
 }
 
 async function retryGeneration(
   conversationId: string,
-  model: Model,
 ): Promise<void> {
   const state = getStateForConversation(conversationId)
+  const previousGenerationId = state.generationId
 
-  const previousUserMessage = [...state.messages]
-    .reverse()
-    .find((message) => message.role === 'user')
-
-  if (!previousUserMessage) {
-    state.generationError = 'No previous user message is available to retry.'
+  if (!previousGenerationId || isStateGenerating(state)) {
     return
   }
 
-  state.draft = previousUserMessage.content
-  await sendMessage(conversationId, model)
+  const requestId = crypto.randomUUID()
+  const controller = new AbortController()
+
+  state.generationRequestId = requestId
+  state.controller = controller
+  state.generationId = null
+  state.lastEventSequence = 0
+  state.assistantDraft = ''
+  state.generationError = ''
+  state.generationStatus = 'queued'
+  state.isSending = true
+
+  await runGenerationStream(
+    state,
+    conversationId,
+    requestId,
+    controller,
+    (signal, onEvent) =>
+      api.retryGeneration(
+        previousGenerationId,
+        signal,
+        onEvent,
+      ),
+  )
 }
 
 async function loadInitialConversations(): Promise<void> {
@@ -659,14 +853,14 @@ function disposeWorkspace(): void {
     if (state.controller) {
       const generationId = state.generationId
 
-      state.controller.abort()
-
       if (generationId) {
         void api.cancelGeneration(generationId).catch(() => undefined)
       }
 
+      state.controller.abort()
       state.controller = null
       state.isSending = false
+      state.generationRequestId = null
     }
   }
 }
@@ -684,12 +878,10 @@ export function useChatWorkspace() {
     sendMessage,
     stopGeneration,
     retryGeneration,
+
     disposeWorkspace,
+
     isGenerating: (state: ConversationWorkspaceState) =>
-      computed(
-        () =>
-          state.generationStatus === 'queued' ||
-          state.generationStatus === 'running',
-      ),
+      computed(() => isStateGenerating(state)),
   }
 }
